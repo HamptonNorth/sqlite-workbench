@@ -30,7 +30,12 @@ const theme = EditorView.theme({
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", lineHeight: "1.5" },
   ".cm-gutters": { backgroundColor: "#f9fafb", color: "#9ca3af", borderRight: "1px solid #e5e7eb" },
-  ".cm-activeLine": { backgroundColor: "#f8fafc" },
+  // Must be see-through: the selection is drawn on a layer BEHIND the text, so a
+  // solid line colour hides it and selecting looks like it does nothing.
+  ".cm-activeLine": { backgroundColor: "rgba(100, 116, 139, .07)" },
+  "& .cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+    backgroundColor: "#bfdbfe",
+  },
   ".cm-tooltip": { border: "1px solid #d1d5db", borderRadius: "6px", boxShadow: "0 6px 20px rgba(0,0,0,.16)", backgroundColor: "#fff" },
   ".cm-tooltip.cm-tooltip-autocomplete > ul": {
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "12px", maxHeight: "16rem", minWidth: "16rem", padding: "3px",

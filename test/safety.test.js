@@ -79,6 +79,8 @@ describe("statement classification (UX only)", () => {
     expect(splitCount("SELECT 1;")).toBe(1);          // trailing ; is one statement
     expect(splitCount("SELECT 1; SELECT 2")).toBe(2);
     expect(splitCount("SELECT ';'")).toBe(1);          // ; inside a string doesn't count
+    expect(splitCount("SELECT 1; -- done")).toBe(1);   // nor does a trailing comment
+    expect(splitCount('SELECT 1 AS [a"b]; DELETE FROM users')).toBe(2);   // a quote inside [ ] hides nothing
   });
 });
 

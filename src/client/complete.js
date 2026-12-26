@@ -1,118 +1,284 @@
-// Schema-aware completion for the SQL editor. Pure functions, no DOM - the
-// popup that renders these lives in workbench.js, and these are unit-tested
-// directly (test/complete.test.js).
+// Schema-aware completion for the SQL editor. Pure functions, no DOM: editor.js
+// shows the results, and test/complete.test.js exercises this directly.
 //
-// The useful case: given
+//   ../shared/sql.js   text -> tokens
+//   scope.js           tokens -> what the caret can see
+//   this file          what belongs here, and in what order
 //
-//     SELECT |
-//     FROM products AS p, product_group AS pg
-//
-// typing `p.` should offer the columns of `products`. That needs two things:
-// the table each alias refers to (parseTableRefs) and what the caret is
-// currently touching (completionContext).
-//
-// This is a deliberately small, regex-based reader, NOT a SQL parser. It reads
-// only the FROM/JOIN clauses well enough to map aliases, and gives up quietly
-// (no suggestions) on anything it doesn't understand - a wrong suggestion is
-// worse than none.
+// The catalog comes from GET /catalog, i.e. from the database and from SQLite
+// itself, so functions and pragmas match the version that will run the query.
 
-// Longest sensible list to put in front of someone; more than this and you
-// should be typing, not scrolling.
-export const MAX_ITEMS = 12;
+import { tokenize, isWord, isPunct, unquoteIdent } from "../shared/sql.js";
+import { scopeAt, findSource } from "./scope.js";
 
-// Clause keywords that end a table list. Table refs live between FROM/JOIN and
-// one of these, so they mark where to stop reading.
-// Both word boundaries matter: without the trailing one, `order` matches inside
-// `orders` and the table list is cut off at its own first table.
-const CLAUSE_END =
-  /\b(?:where|group|order|having|limit|offset|window|union|intersect|except|on|using|join|inner|left|right|full|cross|natural|set|values|returning)\b/i;
+// ---- names ------------------------------------------------------------------
+// Keywords SQLite won't accept as a bare name.
+const RESERVED = new Set((
+  "ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE DEFAULT DEFERRABLE " +
+  "DELETE DISTINCT DROP ELSE ESCAPE EXISTS FOREIGN FROM GROUP HAVING IN INDEX INSERT INTERSECT INTO IS ISNULL " +
+  "JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES RETURNING SELECT SET TABLE THEN TO " +
+  "TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE"
+).split(" "));
 
-/** `"users"`, `[users]`, `` `users` `` -> users */
-export function unquoteIdent(s) {
-  const t = String(s ?? "").trim();
-  if (t.length >= 2) {
-    const a = t[0], b = t[t.length - 1];
-    if ((a === '"' && b === '"') || (a === "`" && b === "`") || (a === "[" && b === "]")) {
-      return t.slice(1, -1);
+export function quoteIdent(name) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !RESERVED.has(name.toUpperCase())
+    ? name
+    : `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A short, unused alias: product_group -> pg. */
+export function suggestAlias(table, taken = []) {
+  const words = table.replace(/([a-z])([A-Z])/g, "$1_$2").split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const base = words.map((w) => w[0]).join("").toLowerCase().replace(/^[^a-z]+/, "") || "t";
+  const used = new Set(taken.map((t) => t.toLowerCase()));
+  const bad = (a) => used.has(a) || KEYWORDS.has(a.toUpperCase());
+  if (!bad(base)) return base;
+  for (let n = 2; ; n++) if (!bad(base + n)) return base + n;
+}
+
+// ---- matching ----------------------------------------------------------------
+/**
+ * How well does `typed` match `name`? Prefix beats word-initials (`pgid` ->
+ * product_group_id) beats substring.
+ * @returns {{score: number, ranges: number[]} | null}  ranges: matched [from, to] pairs
+ */
+export function match(typed, name) {
+  if (!typed) return { score: 0, ranges: [] };
+  const t = typed.toLowerCase(), n = name.toLowerCase();
+  if (n === t) return { score: 100, ranges: [0, n.length] };
+  if (n.startsWith(t)) return { score: 80, ranges: [0, t.length] };
+  if (t.length < 2) return null;
+
+  const wordStart = (i) => i === 0 || /[^a-z0-9]/i.test(name[i - 1]) || (/[A-Z]/.test(name[i]) && /[a-z]/.test(name[i - 1]));
+  // Each typed letter either carries on from the last one or starts a word.
+  const walk = (ti, ni) => {
+    if (ti === t.length) return [];
+    for (let i = ni; i < n.length; i++) {
+      if (n[i] !== t[ti] || !(wordStart(i) || (ti > 0 && i === ni))) continue;
+      const rest = walk(ti + 1, i + 1);
+      if (rest) return [i, ...rest];
+    }
+    return null;
+  };
+  const hits = walk(0, 0);
+  if (hits) return { score: 60, ranges: hits.flatMap((i) => [i, i + 1]) };
+  const at = n.indexOf(t);
+  return at === -1 ? null : { score: 40, ranges: [at, at + t.length] };
+}
+
+// ---- keywords, by where they make sense ----------------------------------------
+const list = (s) => s.split(",").map((k) => k.trim());
+const KW = {
+  start: list("SELECT,INSERT INTO,UPDATE,DELETE FROM,WITH,CREATE TABLE,CREATE INDEX,CREATE UNIQUE INDEX,CREATE VIEW,CREATE TRIGGER,ALTER TABLE,DROP TABLE,DROP INDEX,DROP VIEW,DROP TRIGGER,EXPLAIN,EXPLAIN QUERY PLAN,PRAGMA,VALUES,REPLACE INTO,ANALYZE,REINDEX,VACUUM"),
+  operand: list("NOT,NULL,CASE,EXISTS,CAST,DISTINCT,SELECT,CURRENT_TIMESTAMP,CURRENT_DATE"),
+  operator: list("AND,OR,NOT,IN,LIKE,GLOB,BETWEEN,IS,IS NULL,IS NOT NULL,IS NOT,NOT IN,NOT LIKE,COLLATE,ESCAPE,WHEN,THEN,ELSE,END,OVER,FILTER"),
+  afterSource: list("WHERE,JOIN,LEFT JOIN,INNER JOIN,CROSS JOIN,FULL JOIN,RIGHT JOIN,NATURAL JOIN,ON,USING,GROUP BY,ORDER BY,LIMIT,AS,UNION,UNION ALL,INTERSECT,EXCEPT,RETURNING,SET,INDEXED BY"),
+  afterSelect: list("FROM,AS,WHERE,UNION,UNION ALL,INTERSECT,EXCEPT"),
+  afterWhere: list("GROUP BY,ORDER BY,LIMIT,HAVING,RETURNING,JOIN,LEFT JOIN,WHERE,UNION,UNION ALL,INTERSECT,EXCEPT"),
+  afterOrder: list("ASC,DESC,NULLS FIRST,NULLS LAST,LIMIT,OFFSET,HAVING,ORDER BY,UNION,UNION ALL,INTERSECT,EXCEPT"),
+  afterInto: list("VALUES,SELECT,DEFAULT VALUES,WITH,SET,AS"),
+  afterValues: list("ON CONFLICT,RETURNING,DO UPDATE SET,DO NOTHING"),
+  ddl: list("IF NOT EXISTS,IF EXISTS,AS,TABLE,INDEX,VIEW,TRIGGER,ON,BEFORE,AFTER,INSTEAD OF,INSERT,UPDATE,UPDATE OF,DELETE,FOR EACH ROW,WHEN,BEGIN,END,RENAME TO,RENAME COLUMN,ADD COLUMN,DROP COLUMN,TO,WITHOUT ROWID,STRICT,UNIQUE,TEMP,VIRTUAL TABLE,USING,WHERE"),
+  column: list("INTEGER,TEXT,REAL,BLOB,NUMERIC,ANY,PRIMARY KEY,AUTOINCREMENT,NOT NULL,UNIQUE,DEFAULT,CHECK,REFERENCES,FOREIGN KEY,COLLATE,GENERATED ALWAYS AS,VIRTUAL,STORED,ON DELETE CASCADE,ON DELETE SET NULL,ON UPDATE CASCADE,CONSTRAINT,CURRENT_TIMESTAMP"),
+};
+const KEYWORDS = new Set([...Object.values(KW).flat().flatMap((k) => k.split(" ")), ...RESERVED, "DO", "BY", "IF", "OF", "NO"]);
+// Words that leave an expression waiting for its next operand.
+const NEEDS_OPERAND = [
+  "SELECT", "DISTINCT", "ALL", "WHERE", "ON", "AND", "OR", "NOT", "HAVING", "BY", "SET", "IN", "LIKE", "GLOB", "REGEXP", "MATCH",
+  "BETWEEN", "IS", "CASE", "WHEN", "THEN", "ELSE", "LIMIT", "OFFSET", "RETURNING", "ESCAPE", "EXISTS", "FROM", "VALUES",
+];
+
+// ---- building the list ------------------------------------------------------
+const KIND_RANK = { column: 6, output: 5, source: 4, table: 3, cte: 3, view: 3, alias: 7, function: 2, pragma: 2, keyword: 1 };
+
+function columnDetail(c, from) {
+  return [from, c.type, c.pk && "PK", c.fk && `→ ${c.fk.table}${c.fk.column ? `.${c.fk.column}` : ""}`].filter(Boolean).join(" · ");
+}
+const columnItem = (c, from, text = quoteIdent(c.name)) =>
+  ({ label: c.name, insert: text, kind: "column", detail: columnDetail(c, from) });
+
+// Columns of every table in scope. One that exists in two of them is inserted
+// with its table, since bare it would be an "ambiguous column name" error.
+function scopedColumns({ sources, outer, clause }, catalog) {
+  // `SELECT na|` with no FROM written yet: any table's column might be meant.
+  if (!sources.length && !outer.length && clause === "select") {
+    return Object.entries(catalog.tables ?? {}).flatMap(([name, t]) => t.columns.map((c) => columnItem(c, name)));
+  }
+  const owners = new Map();
+  for (const s of sources) for (const c of s.columns) {
+    const k = c.name.toLowerCase();
+    owners.set(k, (owners.get(k) ?? 0) + 1);
+  }
+  const items = [];
+  const add = (s, qualify) => {
+    const ref = s.alias ?? s.name;
+    for (const c of s.columns) {
+      const col = quoteIdent(c.name);
+      items.push(columnItem(c, ref, ref && qualify(c) ? `${quoteIdent(ref)}.${col}` : col));
+    }
+  };
+  for (const s of sources) add(s, (c) => owners.get(c.name.toLowerCase()) > 1);
+  for (const s of outer) add(s, () => true);
+  return items;
+}
+
+const sourceItems = ({ sources, outer }) =>
+  [...sources, ...outer].filter((s) => s.alias ?? s.name).map((s) => ({
+    label: s.alias ?? s.name, insert: quoteIdent(s.alias ?? s.name), kind: "source",
+    detail: s.alias && s.name ? `alias of ${s.name}` : s.kind,
+  }));
+
+function tableItems(scope, catalog, { readable = true } = {}) {
+  const items = Object.entries(catalog.tables ?? {})
+    .filter(([, t]) => readable || t.type !== "view")
+    .map(([name, t]) => ({ label: name, insert: quoteIdent(name), kind: t.type === "view" ? "view" : "table", detail: t.type ?? "table" }));
+  if (!readable) return items;
+  const ctes = scope.ctes.map((c) => ({ label: c.name, insert: quoteIdent(c.name), kind: "cte", detail: "WITH" }));
+  const fns = Object.keys(catalog.tableFunctions ?? {}).map((name) =>
+    ({ label: name, insert: name, kind: "function", detail: "table function", call: true }));
+  return [...ctes, ...items, ...fns];
+}
+
+const functionItems = (catalog) => (catalog.functions ?? []).map((f) =>
+  ({ label: f.name, insert: f.name, kind: "function", detail: f.kind ?? "function", call: true, noArgs: f.noArgs }));
+
+const keywordItems = (words) => [...new Set(words)].map((k) => ({ label: k, insert: k, kind: "keyword", detail: "" }));
+
+// What fits at the caret. Returns { items, naming? }; `naming` means the user may
+// well be making up a name here, so hold back unless a keyword is clearly meant.
+function candidates(scope, catalog) {
+  const { tokens, before, nested, opener, clause, sinceClause, target } = scope;
+  const prev = before.at(-1);
+  const verb = tokens[0]?.text.toUpperCase();
+  const kw = (...names) => keywordItems(names.flatMap((n) => KW[n]));
+  const tables = (o) => tableItems(scope, catalog, o);
+  const expression = (extra = []) => [
+    ...scopedColumns(scope, catalog), ...extra, ...sourceItems(scope), ...functionItems(catalog), ...kw("operand"),
+  ];
+  const targetColumns = (used) => {
+    const taken = new Set(used.filter((t) => t.type === "word" || t.type === "ident").map((t) => unquoteIdent(t.text).toLowerCase()));
+    return (target?.columns ?? []).filter((c) => !taken.has(c.name.toLowerCase())).map((c) => columnItem(c));
+  };
+
+  if (!prev && !nested) return { items: kw("start") };
+
+  // ---- PRAGMA, CREATE, ALTER, DROP ----
+  if (verb === "PRAGMA") {
+    if (nested) return { items: tables() };
+    return { items: before.length === 1
+      ? (catalog.pragmas ?? []).map((p) => ({ label: p, insert: p, kind: "pragma", detail: "pragma" })) : [] };
+  }
+  if (isWord(prev, "EXPLAIN", "PLAN") && before.length <= 3) return { items: kw("start") };
+  if (verb === "DROP" || verb === "ALTER") {
+    if (isWord(prev, "TABLE", "VIEW") || (isWord(prev, "EXISTS") && isWord(tokens[1], "TABLE", "VIEW"))) return { items: tables({ readable: isWord(tokens[1], "VIEW") }) };
+    if (isWord(prev, "COLUMN") && !isWord(before.at(-2), "ADD")) return { items: targetColumns([]) };
+    return { items: kw(before.some((t) => isWord(t, "ADD")) ? "column" : "ddl"), naming: true };
+  }
+  if (verb === "CREATE" && !before.some((t) => isWord(t, "SELECT")) && !(clause === "where" && prev)) {
+    if (isWord(prev, "REFERENCES") || (isWord(prev, "ON") && !nested)) return { items: tables({ readable: false }) };
+    if (nested && opener.some((t) => isWord(t, "INDEX"))) return { items: [...targetColumns(before), ...functionItems(catalog)] };
+    if (nested && opener.some((t) => isWord(t, "TABLE")) && prev && !isPunct(prev, ",")) return { items: kw("column"), naming: true };
+    if (isWord(prev, "OF")) {
+      const t = Object.entries(catalog.tables ?? {}).find(([n]) => n.toLowerCase() === scope.triggerTable?.toLowerCase());
+      return { items: (t?.[1].columns ?? []).map((c) => columnItem(c)) };
+    }
+    if (isWord(prev, "AS")) return { items: keywordItems(["SELECT", "WITH"]) };
+    if (!nested) return { items: kw("ddl"), naming: true };
+    return { items: kw("column"), naming: true };
+  }
+
+  // ---- inside brackets ----
+  if (nested) {
+    const o = opener.at(-1);
+    const atItem = !prev || isPunct(prev, ",");
+    if (target && !opener.some((t) => isWord(t, "VALUES", "SELECT", "SET", "WHERE"))) {
+      // INSERT INTO t (...)  and  ON CONFLICT (...)
+      return { items: atItem ? targetColumns(isWord(o, "CONFLICT") ? [] : before) : [] };
+    }
+    if (isWord(o, "USING")) {
+      const [last, ...rest] = [...scope.sources].reverse();
+      const shared = (last?.columns ?? []).filter((c) => rest.some((s) => s.columns.some((d) => d.name.toLowerCase() === c.name.toLowerCase())));
+      return { items: atItem ? shared.map((c) => columnItem(c)) : [] };
+    }
+    const inFrom = !prev && (isWord(o, "FROM", "JOIN") || (scope.clause === "from" && isPunct(o, ",")));
+    if (inFrom) return { items: [...keywordItems(["SELECT", "WITH", "VALUES"]), ...tables()] };
+    if (!prev && isWord(o, "AS", "MATERIALIZED")) return { items: keywordItems(["SELECT", "WITH", "VALUES"]) };
+    if (isWord(o, "OVER")) {
+      if (atItem && !prev) return { items: keywordItems(["PARTITION BY", "ORDER BY"]) };
+      if (!isWord(prev, "BY") && !isPunct(prev, ",")) return { items: keywordItems(["ORDER BY", "ASC", "DESC", "ROWS", "RANGE"]) };
     }
   }
-  return t;
-}
 
-/**
- * Read the FROM/JOIN clauses.
- * @returns {{aliases: Map<string,string>, tables: string[]}}
- *   aliases maps a lowercased alias OR table name to the real table name;
- *   tables lists the real tables in scope, in the order written.
- */
-export function parseTableRefs(sql) {
-  const aliases = new Map();
-  const tables = [];
-  const text = String(sql ?? "");
-  const re = /\b(?:from|join)\s+/gi;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    let rest = text.slice(m.index + m[0].length);
-    // Stop at the next clause keyword; what's left is the table list.
-    const end = rest.search(CLAUSE_END);
-    if (end !== -1) rest = rest.slice(0, end);
+  // ---- table names ----
+  const inFromList = clause === "from" && !nested;
+  if (inFromList && (sinceClause.length === 0 || isPunct(prev, ","))) return { items: [...tables()] };
+  if (clause === "into" && sinceClause.length === 0) return { items: [...tables({ readable: false }), ...keywordItems(["OR REPLACE", "OR IGNORE"])] };
 
-    for (const part of rest.split(",")) {
-      const t = part.trim();
-      // Subqueries and table-valued functions aren't resolvable here - skip.
-      if (!t || t.startsWith("(") || t.includes("(")) continue;
-      const bits = t.split(/\s+/).filter(Boolean);
-      const name = unquoteIdent(bits[0]);
-      if (!name) continue;
-
-      let alias = null;
-      if (bits.length >= 3 && /^as$/i.test(bits[1])) alias = unquoteIdent(bits[2]);
-      else if (bits.length === 2) alias = unquoteIdent(bits[1]);
-
-      if (!tables.includes(name)) tables.push(name);
-      aliases.set(name.toLowerCase(), name);
-      if (alias) aliases.set(alias.toLowerCase(), name);
-    }
+  // ---- a new alias, or what follows a table ----
+  if (inFromList || (clause === "into" && !nested)) {
+    if (isWord(prev, "AS")) return { items: aliasItems(scope, before.at(-2)), naming: true };
+    if (isWord(prev, "OR")) return { items: keywordItems(["REPLACE", "IGNORE", "ABORT", "FAIL", "ROLLBACK"]) };
+    if (clause === "into") return { items: kw("afterInto"), naming: true };
+    if (isWord(prev, "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL", "OUTER")) return { items: keywordItems(["JOIN", "OUTER JOIN"]) };
+    return { items: [...aliasItems(scope, prev), ...kw("afterSource")], naming: true };
   }
-  return { aliases, tables };
-}
 
-// An odd number of unescaped single quotes before the caret means we're inside a
-// string literal, where a column name is never what you want.
-function insideString(before) {
-  let open = false;
-  for (let i = 0; i < before.length; i++) {
-    if (before[i] !== "'") continue;
-    if (open && before[i + 1] === "'") { i++; continue; }  // '' escape
-    open = !open;
+  // ---- UPDATE t SET col = ... ----
+  if (clause === "set" && !nested && (sinceClause.length === 0 || isPunct(prev, ","))) {
+    const assigned = sinceClause.filter((t, i) => isPunct(sinceClause[i + 1], "="));
+    return { items: targetColumns(assigned) };
   }
-  return open;
+  if (isWord(prev, "CONFLICT", "NOTHING") || (clause === "values" && !nested && prev && !isWord(prev, "VALUES") && !isPunct(prev, ","))) {
+    return { items: kw("afterValues") };
+  }
+  if (isWord(prev, "DO")) return { items: keywordItems(["UPDATE SET", "NOTHING"]) };
+  if (isWord(prev, "GROUP", "ORDER")) return { items: keywordItems(["BY"]) };
+  if (isWord(prev, "AS")) return { items: [] };
+
+  // ---- expressions ----
+  const wantsOperand = !prev || isWord(prev, ...NEEDS_OPERAND) || (prev.type === "punct" && !(isPunct(prev, "*") && isStar(before)));
+  if (wantsOperand) {
+    // ORDER BY and friends can use the names this SELECT gives its results.
+    const outputs = ["order", "group", "having"].includes(clause)
+      ? scope.outputs.filter((o) => o.alias).map((o) => ({ label: o.name, insert: quoteIdent(o.name), kind: "output", detail: "result column" }))
+      : [];
+    return { items: expression(outputs) };
+  }
+  const next = nested ? [] : { select: "afterSelect", order: "afterOrder", group: "afterOrder", limit: "afterOrder", set: "afterWhere", returning: "afterSelect" }[clause] ?? "afterWhere";
+  return { items: kw(...[].concat(next), "operator"), naming: clause === "select" || clause === "returning" };
 }
 
-/**
- * What is the caret touching?
- * @returns {{kind: "qualified"|"bare", qualifier?: string, prefix: string} | null}
- */
-export function completionContext(before) {
-  if (insideString(before)) return null;
-  // alias.prefix  (prefix may be empty - that's the `p.` case)
-  const q = /(?:^|[^\w.$])([\w"`\][]+)\.(\w*)$/.exec(before);
-  if (q) return { kind: "qualified", qualifier: unquoteIdent(q[1]), prefix: q[2] };
-  // a bare word, but never straight after a dot we failed to parse
-  const b = /(?:^|[^\w.$])(\w*)$/.exec(before);
-  if (b) return { kind: "bare", prefix: b[1] };
-  return null;
+// `*` after SELECT, a comma or a dot is "all columns"; elsewhere it multiplies.
+function isStar(before) {
+  const p = before.at(-2);
+  return !p || isPunct(p, ",") || isPunct(p, ".") || isWord(p, "SELECT", "DISTINCT", "ALL", "RETURNING");
 }
 
-// Resolve a qualifier to a real table: an alias, or a table named directly
-// (case-insensitively, since SQLite identifiers are case-insensitive).
-function resolveTable(qualifier, aliases, schema) {
+function aliasItems(scope, tableToken) {
+  if (tableToken?.type !== "word" && tableToken?.type !== "ident") return [];
+  const table = unquoteIdent(tableToken.text);
+  const src = scope.sources.findLast((s) => s.name?.toLowerCase() === table.toLowerCase());
+  if (!src) return [];   // the token was itself an alias, or a keyword
+  const taken = [...scope.sources, ...scope.outer].flatMap((s) => [s.alias, s.name]).filter(Boolean);
+  // The word being typed may already have been read as this table's alias.
+  const alias = suggestAlias(table, taken.filter((a) => a !== src.alias));
+  return [{ label: alias, insert: alias, kind: "alias", detail: `alias for ${src.name}` }];
+}
+
+function qualified(qualifier, scope, catalog) {
   const key = qualifier.toLowerCase();
-  if (aliases.has(key)) return aliases.get(key);
-  for (const name of Object.keys(schema)) {
-    if (name.toLowerCase() === key) return name;
+  if ((key === "main" || key === "temp") && !findSource(qualifier, scope.sources)) {
+    return tableItems({ ctes: [] }, { tables: catalog.tables }, {});
   }
-  return null;
+  const table = (name) => Object.entries(catalog.tables ?? {}).find(([n]) => n.toLowerCase() === name?.toLowerCase());
+  const columns = (hit) => (hit ? { name: hit[0], columns: hit[1].columns } : null);
+  const source =
+    findSource(qualifier, scope.sources) ??
+    findSource(qualifier, scope.outer) ??
+    (scope.triggerTable && (key === "new" || key === "old") ? columns(table(scope.triggerTable)) : null) ??
+    (key === "excluded" ? scope.target : null) ??
+    columns(table(qualifier));   // named in full, before there's a FROM
+  return (source?.columns ?? []).map((c) => columnItem(c, source.name ?? qualifier));
 }
 
 /**
@@ -120,49 +286,66 @@ function resolveTable(qualifier, aliases, schema) {
  * @param {object} o
  * @param {string} o.sql     full editor contents
  * @param {number} o.caret   caret offset
- * @param {Record<string,string[]>} o.schema  table -> column names
+ * @param {object} o.catalog { tables: { name: { type, columns: [{name,type,pk,fk}] } },
+ *   functions: [{name, kind, noArgs}], pragmas: [name], tableFunctions: { name: [column] } }
  * @param {boolean} [o.force] explicit request (Ctrl+Space): suggest even with
- *   no prefix typed, where typing-as-you-go would stay quiet.
- * @returns {{items: {value:string, detail:string, kind:string}[], prefix: string} | null}
+ *   nothing typed, where typing-as-you-go would stay quiet.
+ * @returns {{from: number, to: number, items: object[]} | null}  best first; each
+ *   item is { label, insert, kind, detail, ranges, call?, noArgs? }
  */
-export function completionsFor({ sql, caret, schema = {}, force = false } = {}) {
-  const before = String(sql ?? "").slice(0, caret);
-  const ctx = completionContext(before);
-  if (!ctx) return null;
+export function completionsFor({ sql, caret, catalog = {}, force = false } = {}) {
+  const text = String(sql ?? "");
+  const tokens = tokenize(text);
+  // The token being typed: one that ends at the caret, or that the caret is in.
+  const at = tokens.find((t) => t.start < caret && (caret < t.end || (caret === t.end && (t.open || t.type !== "punct"))));
+  if (at && ["string", "blob", "number", "param"].includes(at.type)) return null;
+  if (at?.type === "comment" && (at.open || caret < at.end || at.text.startsWith("--"))) return null;
 
-  const { aliases, tables: inScope } = parseTableRefs(sql);
-  const prefix = ctx.prefix.toLowerCase();
-  let items = [];
+  const naming = at?.type === "word" || at?.type === "ident";
+  if (at?.type === "ident" && !at.open && caret === at.end) return null;   // "name"| is finished
+  const from = naming ? at.start : caret;
+  const to = at?.type === "ident" ? at.end : caret;
+  const typed = naming ? (at.type === "ident" ? text.slice(from + 1, caret) : text.slice(from, caret)) : "";
 
-  if (ctx.kind === "qualified") {
-    const table = resolveTable(ctx.qualifier, aliases, schema);
-    if (!table || !schema[table]) return null;
-    // Schema order, not alphabetical: the natural column order of a table is
-    // more recognisable than an alphabetised one.
-    items = schema[table].map((c) => ({ value: c, detail: table, kind: "column" }));
+  const i = tokens.findIndex((t) => t.start >= from);
+  const prior = tokens.slice(0, i === -1 ? tokens.length : i).filter((t) => t.type !== "comment");
+  const dotted = isPunct(prior.at(-1), ".");
+  if (!dotted && !typed && !force) return null;   // or every space would open a menu
+
+  const scope = scopeAt(text, from, catalog);
+  let found;
+  if (dotted) {
+    const q = prior.at(-2);
+    if (q?.type !== "word" && q?.type !== "ident") return null;
+    found = { items: qualified(unquoteIdent(q.text), scope, catalog) };
   } else {
-    // Typing-as-you-go needs at least a letter, or every keystroke pops a menu.
-    if (!force && ctx.prefix.length < 1) return null;
-    const cols = [];
-    for (const t of inScope) {
-      for (const c of schema[t] ?? []) cols.push({ value: c, detail: t, kind: "column" });
-    }
-    const tbls = Object.keys(schema)
-      .sort()
-      .map((t) => ({ value: t, detail: "table", kind: "table" }));
-    // Columns of tables you've already named beat the full table list.
-    items = [...cols.sort((a, b) => a.value.localeCompare(b.value)), ...tbls];
+    found = candidates(scope, catalog);
   }
 
+  // Keywords follow the case you're typing in.
+  const lower = /^[a-z]/.test(typed);
+  const items = [];
   const seen = new Set();
-  items = items.filter((i) => {
-    if (!i.value.toLowerCase().startsWith(prefix)) return false;
-    const key = `${i.kind}:${i.detail}:${i.value}`;
-    if (seen.has(key)) return false;
+  for (const [order, item] of found.items.entries()) {
+    if (at?.type === "ident" && !["column", "table", "view", "cte", "source", "output"].includes(item.kind)) continue;
+    const m = match(typed, item.label);
+    if (!m) continue;
+    // Loose matches are for your own names; for SQL's they'd just be noise.
+    if (typed && ["keyword", "function", "pragma"].includes(item.kind) && m.score < 80) continue;
+    if (found.naming && !force && item.kind === "keyword" && typed.length < 2) continue;
+    const key = `${item.kind}:${item.detail}:${item.insert}`;
+    if (seen.has(key)) continue;
     seen.add(key);
-    return true;
-  });
+    const cased = item.kind === "keyword" && lower
+      ? { label: item.label.toLowerCase(), insert: item.insert.toLowerCase() } : {};
+    items.push({ ...item, ...cased, ranges: m.ranges, score: m.score, order });
+  }
+  // Schema order within a kind: a table's own column order is more recognisable
+  // than an alphabetical one.
+  items.sort((a, b) => b.score - a.score || KIND_RANK[b.kind] - KIND_RANK[a.kind] || a.order - b.order);
 
-  if (!items.length) return null;
-  return { items: items.slice(0, MAX_ITEMS), prefix: ctx.prefix };
+  // Nothing left to add: let Enter be Enter.
+  const done = (it) => it.insert === typed && !it.call;
+  if (!items.length || (!force && (items.some((it) => it.kind === "keyword" && done(it)) || items.every(done)))) return null;
+  return { from, to, items: items.map(({ score, order, ...it }) => it) };
 }

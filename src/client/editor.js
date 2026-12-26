@@ -1,0 +1,129 @@
+// The SQL editor: a CodeMirror view, set up for SQLite. Knows nothing about the
+// rest of the UI - workbench.js gives it callbacks and tells it which tab to show.
+
+import { EditorState } from "@codemirror/state";
+import {
+  EditorView, keymap, placeholder, lineNumbers, drawSelection, dropCursor, rectangularSelection,
+  crosshairCursor, highlightActiveLine, highlightSpecialChars,
+} from "@codemirror/view";
+import { history, defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { HighlightStyle, syntaxHighlighting, bracketMatching, indentOnInput } from "@codemirror/language";
+import {
+  autocompletion, completionKeymap, closeCompletion, acceptCompletion, closeBrackets, closeBracketsKeymap,
+  insertBracket, pickedCompletion,
+} from "@codemirror/autocomplete";
+import { SQLite } from "@codemirror/lang-sql";
+import { tags } from "@lezer/highlight";
+import { completionsFor } from "./complete.js";
+
+const highlight = HighlightStyle.define([
+  { tag: tags.keyword, color: "#4338ca", fontWeight: "600" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#0369a1" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#047857" },
+  { tag: [tags.number, tags.bool, tags.null], color: "#b45309" },
+  { tag: tags.comment, color: "#6b7280", fontStyle: "italic" },
+]);
+
+const theme = EditorView.theme({
+  "&": { height: "100%", fontSize: "13px", backgroundColor: "#fff" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", lineHeight: "1.5" },
+  ".cm-gutters": { backgroundColor: "#f9fafb", color: "#9ca3af", borderRight: "1px solid #e5e7eb" },
+  ".cm-activeLine": { backgroundColor: "#f8fafc" },
+  ".cm-tooltip": { border: "1px solid #d1d5db", borderRadius: "6px", boxShadow: "0 6px 20px rgba(0,0,0,.16)", backgroundColor: "#fff" },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul": {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "12px", maxHeight: "16rem", minWidth: "16rem", padding: "3px",
+  },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { display: "flex", alignItems: "baseline", gap: "10px", padding: "3px 8px", borderRadius: "4px" },
+  ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "#1e293b", color: "#fff" },
+  ".cm-completionLabel": { flex: "1", whiteSpace: "nowrap" },
+  ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "700", color: "#4f46e5" },
+  "li[aria-selected] .cm-completionMatchedText": { color: "#c7d2fe" },
+  ".cm-completionDetail": { fontFamily: "ui-sans-serif, system-ui, sans-serif", fontStyle: "normal", fontSize: "10px", opacity: ".6", marginLeft: "0" },
+  ".cm-panels": { backgroundColor: "#f9fafb", color: "#1f2937" },
+});
+
+// Accept a completion. A function also gets its brackets, caret inside.
+const applyItem = (item) => (view, completion, from, to) => {
+  view.dispatch({
+    changes: { from, to, insert: item.insert },
+    selection: { anchor: from + item.insert.length },
+    userEvent: "input.complete",
+    annotations: pickedCompletion.of(completion),
+  });
+  const next = view.state.sliceDoc(view.state.selection.main.head, view.state.selection.main.head + 1);
+  if (!item.call || next === "(") return;
+  const open = insertBracket(view.state, "(");   // as if typed, so typing ")" steps over it
+  view.dispatch(open ?? view.state.replaceSelection("()"));
+  if (item.noArgs) view.dispatch({ selection: { anchor: view.state.selection.main.head + 1 } });
+};
+
+/**
+ * @param {object} o
+ * @param {ShadowRoot|Document} o.root  where the editor is mounted (for its styles)
+ * @param {() => object} o.catalog      current schema, see complete.js
+ * @param {(sql: string) => void} o.onChange  the user edited the text
+ * @param {() => void} o.onRun          Ctrl+Enter
+ */
+export function createEditor({ root, catalog, onChange, onRun }) {
+  const source = (ctx) => {
+    const r = completionsFor({ sql: ctx.state.doc.toString(), caret: ctx.pos, catalog: catalog(), force: ctx.explicit });
+    if (!r) return null;
+    return {
+      from: r.from,
+      to: r.to,
+      filter: false,   // already matched and ranked
+      options: r.items.map((item) => ({ label: item.label, detail: item.detail, apply: applyItem(item), ranges: item.ranges })),
+      getMatch: (completion) => completion.ranges,
+    };
+  };
+
+  const extensions = [
+    keymap.of([
+      { key: "Mod-Enter", run: (v) => { closeCompletion(v); onRun(); return true; } },
+      { key: "Tab", run: acceptCompletion },
+      ...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
+    ]),
+    lineNumbers(), highlightActiveLine(), highlightSpecialChars(), history(), drawSelection(), dropCursor(),
+    EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(),
+    indentOnInput(), bracketMatching(), closeBrackets(), search({ top: true }), highlightSelectionMatches(),
+    SQLite.extension, syntaxHighlighting(highlight),
+    autocompletion({ override: [source], icons: false }),
+    EditorView.lineWrapping,
+    placeholder("One statement per run, e.g.  SELECT * FROM users LIMIT 20;"),
+    EditorView.contentAttributes.of({ "aria-label": "SQL editor", spellcheck: "false" }),
+    EditorView.updateListener.of((u) => { if (u.docChanged) onChange(u.state.doc.toString()); }),
+    theme,
+  ];
+  const fresh = (sql) => EditorState.create({ doc: sql, extensions });
+
+  const view = new EditorView({ state: fresh(""), root });
+  const saved = new Map();   // tab id -> its state, so each tab keeps its own undo history
+  let current = null;
+
+  return {
+    view,
+    dom: view.dom,
+    get sql() { return view.state.doc.toString(); },
+    focus() { view.focus(); },
+
+    /** Show a tab. Restores its caret and undo history if its text is unchanged. */
+    show(id, sql) {
+      if (id === current && this.sql === sql) return;
+      if (current !== null) saved.set(current, view.state);
+      const state = saved.get(id);
+      current = id;
+      view.setState(state?.doc.toString() === sql ? state : fresh(sql));   // doesn't call onChange
+    },
+
+    /** Drop the saved state of tabs that no longer exist. */
+    keepOnly(ids) { for (const id of saved.keys()) if (!ids.has(id)) saved.delete(id); },
+
+    /** Replace the whole text as one undoable edit. */
+    replace(sql) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: sql }, userEvent: "input.format" });
+      view.focus();
+    },
+  };
+}

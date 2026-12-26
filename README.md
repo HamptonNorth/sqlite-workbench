@@ -103,11 +103,14 @@ Options:
 - **Format** (via `sql-formatter`), **Check** (parse-only), **Run**, and — for a
   write — **Run and Commit Change** (the two-step commit). `Ctrl+Enter` runs; it never
   commits.
-- **Schema-aware autocomplete**: type `p.` and get the columns of whatever `p`
-  aliases in the `FROM`/`JOIN` clause (it reads aliases wherever they appear, so
-  it works before you've finished the query); a bare word suggests table names
-  and the columns of tables already in scope. `Ctrl+Space` asks explicitly,
-  `↑`/`↓` choose, `Enter`/`Tab` accept (`Ctrl+Z` undoes), `Esc` dismisses.
+- **SQL editor** (CodeMirror): highlighting, bracket matching, find/replace
+  (`Ctrl+F`), multiple cursors, and undo history per tab.
+- **Schema-aware autocomplete** that follows the statement you're in: tables
+  after `FROM`, the target's columns in `INSERT (…)` and `UPDATE … SET`, and the
+  columns of aliases, CTEs, subqueries, `NEW`/`OLD` and `excluded`. Loose matching
+  finds `product_group_id` from `pgid`; ambiguous columns are qualified and awkward
+  names quoted for you. Functions and pragmas come from the running SQLite.
+  `Ctrl+Space` asks explicitly, `Enter`/`Tab` accept, `Esc` dismisses.
 - Results grid: both-axis scroll, single-line rows, long cells truncated with a
   click-for-full-value modal, zebra striping. CSV / text export covers the whole
   result, past the grid's 1,000-row cap.
@@ -174,9 +177,14 @@ src/server/
   sidecar.js          # .workbench/<db>.sqlite: audit trail + snippets
   registry.js         # project registry loader
   opsplan.js          # generates the runnable ops scripts
-src/shared/values.js  # how values travel, display and export
+src/shared/
+  values.js           # how values travel, display and export
+  sql.js              # tokenizer + statement splitter
 src/client/
   workbench.js        # the Shadow-DOM <sqlite-workbench> web component
+  editor.js           # the CodeMirror SQL editor
+  complete.js         # what autocomplete offers, and in what order
+  scope.js            # which tables and aliases the caret can see
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests

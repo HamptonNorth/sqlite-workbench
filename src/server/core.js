@@ -9,6 +9,7 @@
 // is UX only: a friendly error + choosing read-vs-write intent.
 
 import { encodeValue, isCutBlob, formatRow } from "../shared/values.js";
+import { splitStatements } from "../shared/sql.js";
 
 // Hard cap so a runaway query can't flood the browser.
 export const MAX_ROWS = 1000;
@@ -55,24 +56,10 @@ export function isRead(sqlite, sql) {
   return readonly && reader && pragmaIsRead(sql);
 }
 
-// One statement per run. Trailing semicolon is fine; a second statement is not.
-// (bun:sqlite's query() would only run the first anyway - better to say so.)
+// One statement per run. A trailing semicolon or comment is fine, and so are the
+// semicolons inside a CREATE TRIGGER body; a second statement is not.
 export function splitCount(sql) {
-  let n = 0, inS = false, inD = false, inLine = false, inBlock = false;
-  const s = String(sql ?? "");
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i], next = s[i + 1];
-    if (inLine)  { if (ch === "\n") inLine = false; continue; }
-    if (inBlock) { if (ch === "*" && next === "/") { inBlock = false; i++; } continue; }
-    if (inS) { if (ch === "'") inS = false; continue; }
-    if (inD) { if (ch === '"') inD = false; continue; }
-    if (ch === "-" && next === "-") { inLine = true; i++; continue; }
-    if (ch === "/" && next === "*") { inBlock = true; i++; continue; }
-    if (ch === "'") { inS = true; continue; }
-    if (ch === '"') { inD = true; continue; }
-    if (ch === ";" && s.slice(i + 1).trim()) n++;   // ; with real SQL after it
-  }
-  return n + 1;
+  return Math.max(1, splitStatements(sql).length);
 }
 
 export function rejectMultiple(sql) {
@@ -86,33 +73,65 @@ export function handleTables(sqlite) {
   return { status: 200, body: { tables: sqlite.listTables() } };
 }
 
-// ---- GET /columns ----
-// Every visible table/view mapped to its column names, in one query, for the
-// editor's autocomplete. Deliberately just names: the client needs enough to
-// suggest `p.<column>`, not the full schema (that's /schema/:table).
-export function handleColumns(sqlite) {
+// ---- GET /catalog ----
+// What the editor's autocomplete can offer: every visible table with its columns,
+// plus the functions and pragmas this very SQLite has.
+
+// Internals and extension plumbing that nobody types by hand.
+const HIDDEN_FUNCTIONS = /^(fts\d|geopoly|rtree|match$|matchinfo|offsets|optimize|subtype|load_extension|sqlite_log|unistr|like(lihood|ly)$|unlikely)/;
+const WINDOW_ONLY = new Set([
+  "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead",
+  "first_value", "last_value", "nth_value",
+]);
+
+export function handleCatalog(sqlite) {
   const ro = sqlite.readonlyDb();
+  // Pragmas as table-valued functions - one round trip instead of one per table.
+  // A view whose source table is missing simply yields no rows.
   // table_xinfo rather than table_info, which leaves out generated columns
   // (hidden = 1 is a virtual table's internal column; those stay out).
-  // pragma_table_xinfo as a table-valued function - one round trip instead of a
-  // PRAGMA per table. A view whose source table is missing simply yields no rows.
-  const rows = ro
-    .query(`
-      SELECT m.name AS tbl, p.name AS col
-      FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p
-      WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden <> 1
-      ORDER BY m.name, p.cid
-    `)
-    .all();
+  const columns = ro.query(`
+    SELECT m.name AS tbl, m.type AS kind, p.name, p.type, p.pk
+    FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p
+    WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden <> 1
+    ORDER BY m.name, p.cid
+  `).all();
+  const keys = ro.query(`
+    SELECT m.name AS tbl, f."from" AS col, f."table" AS ref, f."to" AS refCol
+    FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+    WHERE m.type = 'table'
+  `).all();
+
   // Keep the same visibility rules as the sidebar, so autocomplete never offers
   // a table the user can't see listed.
   const visible = new Set(sqlite.listTables().map((t) => t.name));
   const tables = {};
-  for (const { tbl, col } of rows) {
+  for (const { tbl, kind, name, type, pk } of columns) {
     if (!visible.has(tbl)) continue;
-    (tables[tbl] ??= []).push(col);
+    const col = { name, type };
+    if (pk) col.pk = true;
+    (tables[tbl] ??= { type: kind, columns: [] }).columns.push(col);
   }
-  return { status: 200, body: { tables } };
+  for (const { tbl, col, ref, refCol } of keys) {
+    const c = tables[tbl]?.columns.find((x) => x.name.toLowerCase() === col.toLowerCase());
+    if (c) c.fk = { table: ref, column: refCol };   // column is null when it means "the primary key"
+  }
+
+  const functions = ro.query(`
+    SELECT name, max(type IN ('a','w')) AS agg, max(narg) = 0 AND min(narg) = 0 AS noArgs
+    FROM pragma_function_list GROUP BY name ORDER BY name
+  `).all()
+    .filter((f) => /^[a-z]\w*$/.test(f.name) && !f.name.startsWith("current_") && !HIDDEN_FUNCTIONS.test(f.name))
+    .map((f) => ({
+      name: f.name,
+      kind: WINDOW_ONLY.has(f.name) ? "window function" : f.agg ? "aggregate" : "function",
+      ...(f.noArgs ? { noArgs: true } : {}),
+    }));
+  const pragmas = ro.query("SELECT name FROM pragma_pragma_list ORDER BY name").all().map((p) => p.name);
+  const tableFunctions = Object.fromEntries(["json_each", "json_tree"].map((fn) => [
+    fn, ro.query("SELECT name FROM pragma_table_xinfo($fn) WHERE hidden = 0").all({ $fn: fn }).map((c) => c.name),
+  ]));
+  return { status: 200, body: { tables, functions, pragmas, tableFunctions } };
 }
 
 // ---- GET /schema/:table ----
@@ -286,7 +305,12 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
     try {
       const before = count().total;
       if (returnsRows) returned = collectRows(db, text);
-      else db.run(text);
+      else {
+        // prepare(), not db.run(): it compiles one statement and no more, so
+        // nothing after it - a stray COMMIT, say - could run even if miscounted.
+        const stmt = db.prepare(text);
+        try { stmt.run(); } finally { stmt.finalize(); }
+      }
       const after = count();
       const total = after.total - before;
       changes = total > 0 ? after.own : 0;   // DDL leaves changes() at its old value

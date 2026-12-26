@@ -58,7 +58,7 @@ describe("other websites can't use the API", () => {
 
   it("refuses a rebound hostname, for reads and the page itself", async () => {
     const headers = { host: "evil.example" };
-    expect((await fetch(`${at}/api/columns`, { headers })).status).toBe(403);
+    expect((await fetch(`${at}/api/catalog`, { headers })).status).toBe(403);
     expect((await fetch(`${at}/`, { headers })).status).toBe(403);
   });
 

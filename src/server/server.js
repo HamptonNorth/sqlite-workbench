@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { readdirSync, existsSync, statSync } from "node:fs";
 import { resolve, join, basename, sep } from "node:path";
 import {
-  handleTables, handleColumns, handleSchema, handleCheck, isRead,
+  handleTables, handleCatalog, handleSchema, handleCheck, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
 import { loadProjects, getProject } from "./registry.js";
@@ -260,8 +260,8 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           return send(handleTables(conn.sqlite));
         }
 
-        if (method === "GET" && route === "/columns") {
-          return send(handleColumns(conn.sqlite));
+        if (method === "GET" && route === "/catalog") {
+          return send(handleCatalog(conn.sqlite));
         }
 
         if (method === "GET" && route.startsWith("/schema/")) {

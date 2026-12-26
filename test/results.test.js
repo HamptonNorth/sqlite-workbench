@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
-import { handleRun, handleExport, handleColumns, handleSchema, MAX_ROWS } from "../src/server/core.js";
+import { handleRun, handleExport, handleCatalog, handleSchema, MAX_ROWS } from "../src/server/core.js";
 import { BLOB_PREVIEW, displayValue, formatTable } from "../src/shared/values.js";
 
 let dir, db;
@@ -46,9 +46,27 @@ describe("columns", () => {
   });
 
   it("includes generated columns in autocomplete and the schema tab", () => {
-    expect(handleColumns(db).body.tables.a).toEqual(["id", "name", "up"]);
+    expect(handleCatalog(db).body.tables.a.columns.map((c) => c.name)).toEqual(["id", "name", "up"]);
     const cols = handleSchema(db, "a").body.columns;
     expect(cols.map((c) => [c.name, c.generated])).toEqual([["id", false], ["name", false], ["up", true]]);
+  });
+});
+
+describe("the autocomplete catalog", () => {
+  it("describes columns, keys, and this SQLite's own functions and pragmas", () => {
+    const { tables, functions, pragmas, tableFunctions } = handleCatalog(db).body;
+    expect(tables.b).toEqual({ type: "table", columns: [
+      { name: "id", type: "INTEGER", pk: true },
+      { name: "a_id", type: "INTEGER", fk: { table: "a", column: "id" } },
+      { name: "name", type: "TEXT" },
+    ] });
+    const fn = Object.fromEntries(functions.map((f) => [f.name, f]));
+    expect(fn.count.kind).toBe("aggregate");
+    expect(fn.row_number).toEqual({ name: "row_number", kind: "window function", noArgs: true });
+    expect(fn.json_extract.kind).toBe("function");
+    expect(fn.load_extension).toBeUndefined();
+    expect(pragmas).toContain("integrity_check");
+    expect(tableFunctions.json_each).toContain("value");
   });
 });
 
@@ -97,6 +115,15 @@ describe("writes", () => {
     const r = run("WITH x AS (SELECT 1 AS i) UPDATE a SET name = 'zed' WHERE id IN (SELECT i FROM x)");
     expect(r).toMatchObject({ mode: "write", committed: false, rowsAffected: 1 });
     expect(run("SELECT name FROM a WHERE id = 1").rows).toEqual([["ann"]]);   // rolled back
+  });
+
+  it("creates a trigger, whose body has semicolons of its own", () => {
+    const sql = "CREATE TRIGGER a_ins AFTER INSERT ON a BEGIN INSERT INTO log VALUES ('1'); INSERT INTO log VALUES ('2'); END;";
+    expect(run(sql)).toMatchObject({ mode: "write", committed: false });
+    expect(run(sql, { commit: true }).committed).toBe(true);
+    expect(run("INSERT INTO a (name) VALUES ('t')")).toMatchObject({ rowsAffected: 1, sideChanges: 2 });
+    expect(run("DROP TRIGGER a_ins", { commit: true }).committed).toBe(true);
+    expect(run(`${sql} DELETE FROM a`).error).toContain("One statement per run");
   });
 
   it("shows RETURNING rows", () => {

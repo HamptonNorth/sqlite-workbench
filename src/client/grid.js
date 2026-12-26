@@ -1,5 +1,6 @@
 // <wb-grid>: the results table. Sorts, filters, resizes, selects and copies the
-// rows it was given; it never asks the server for anything.
+// rows it was given, and collects edits to them; it never asks the server for
+// anything, so nothing here can change the database.
 //
 // Only the rows in view are in the page, so ten thousand scroll as smoothly as
 // ten. That relies on every row being ROW_H high. Wrapped rows aren't, so in wrap
@@ -10,6 +11,7 @@ import { displayValue } from "../shared/values.js";
 import { arrange, isNumeric } from "./rows.js";
 import { copyRows } from "./copy.js";
 import { copyText } from "./clipboard.js";
+import { canEdit, editedRow, parseInput, setEdit } from "./edits.js";
 
 const ROW_H = 22;
 const OVERSCAN = 12;        // rows kept ready above and below the view
@@ -32,7 +34,9 @@ class ResultGrid extends LitElement {
     result:  { attribute: false },  // { columns, rows, rowCount, ms, capped }
     view:    { attribute: false },  // see newView(); this element changes it
     context: { attribute: false },  // () => ({ sql, catalog }), to name the table in an INSERT
+    editing: { attribute: false },  // see editPlan() in edits.js; null when read-only
     wrap:    { type: Boolean },
+    _editor: { state: true },       // { r, c, i, text, top, left, width } the cell being typed in
     _from:   { state: true },       // first row in the page
     _count:  { state: true },
     _sel:    { state: true },       // { r, c, r2, c2 }: anchor and moving corner, as shown
@@ -43,6 +47,8 @@ class ResultGrid extends LitElement {
     super();
     this.view = newView();
     this.wrap = false;
+    this.editing = null;
+    this._editor = null;
     this._from = 0; this._count = 60;
     this._sel = null; this._said = null;
     this._shown = [];               // indexes into rows, sorted and filtered
@@ -78,7 +84,7 @@ class ResultGrid extends LitElement {
       // The same columns again: keep the widths, sort and filters.
       if (this.view.key !== key) Object.assign(this.view, newView(), { key, widths: columns.map((_, i) => Math.max(START_MIN_W, this._fit(i, START_MAX_W))) });
       this._numeric = columns.map((_, i) => rows.some((r) => r[i] !== null) && rows.every((r) => r[i] === null || isNumeric(r[i])));
-      this._arrange();
+      this._arrange(this.result.keepPlace);
     }
     if (changed.has("wrap")) this._count = this.wrap ? WRAP_STEP : 60;
   }
@@ -87,8 +93,10 @@ class ResultGrid extends LitElement {
   }
 
   // ---- which rows -----------------------------------------------------------
-  _arrange() {
+  _arrange(keepPlace = false) {
     this._shown = arrange(this.result.rows, this.view);
+    this._editor = null;
+    if (keepPlace && this._shown.length > (this._sel?.r2 ?? 0)) return;   // refreshed after an edit
     this._sel = null;
     this._from = 0;
     if (this.wrap) this._count = WRAP_STEP;
@@ -199,7 +207,7 @@ class ResultGrid extends LitElement {
   }
 
   _key(e) {
-    if (e.target !== this._scroller) return;   // typing in a filter box
+    if (e.target !== this._scroller) return;   // typing in a filter box, or a cell
     const rows = this._shown.length, cols = this.result.columns.length;
     if (!rows) return;
     const ctrl = e.ctrlKey || e.metaKey;
@@ -210,7 +218,17 @@ class ResultGrid extends LitElement {
       return;
     }
     if (e.key === "Escape") { this._sel = null; return; }
-    if (e.key === "Enter") { e.preventDefault(); this._open(s.r2, s.c2); return; }
+    if (e.key === "Enter" || e.key === "F2") { e.preventDefault(); this._openOrEdit(s.r2, s.c2); return; }
+    if (this._sel && this.editing?.table) {
+      if (e.key === "Delete") { e.preventDefault(); this._clearCells(); return; }
+      if (ctrl && e.key.toLowerCase() === "z") { e.preventDefault(); this._undoEdit(); return; }
+      // Typing over a cell replaces it, as in a spreadsheet.
+      if (e.key.length === 1 && !ctrl && !e.altKey && this._editable(s.r2, s.c2)) {
+        e.preventDefault();
+        this._startEdit(s.r2, s.c2, e.key);
+        return;
+      }
+    }
     const page = Math.max(1, Math.floor(this._scroller.clientHeight / ROW_H) - 2);
     const to = {
       ArrowUp: [ctrl ? 0 : s.r2 - 1, s.c2], ArrowDown: [ctrl ? rows : s.r2 + 1, s.c2],
@@ -241,6 +259,114 @@ class ResultGrid extends LitElement {
     else if (top + height > s.scrollTop + s.clientHeight - head) s.scrollTop = top + height - s.clientHeight + head;
   }
 
+  // ---- editing --------------------------------------------------------------
+  _editable(r, c) {
+    const i = this._shown[r];
+    return i !== undefined && c >= 0 && canEdit(this.editing, c, this.result.rows[i][c]);
+  }
+  _openOrEdit(r, c) { if (this._editable(r, c)) this._startEdit(r, c); else this._open(r, c); }
+
+  // The text box sits over the cell rather than in it, so it has room for a long
+  // value and stays put while rows come and go underneath.
+  async _startEdit(r, c, typed) {
+    await this._reveal(r, c);
+    this._window();
+    await this.updateComplete;
+    const td = this.renderRoot.querySelector(`tr[data-r="${r}"] td[data-c="${c}"]`);
+    if (!td) return;
+    const cell = td.getBoundingClientRect(), s = this._scroller, box = s.getBoundingClientRect();
+    const i = this._shown[r], value = editedRow(this.result, i)[c];
+    const width = Math.min(Math.max(cell.width, 260), Math.max(260, s.clientWidth - NUM_W - 8));
+    this._sel = { r, c, r2: r, c2: c };
+    this._editor = {
+      r, c, i, value, width,
+      top: cell.top - box.top + s.scrollTop,
+      left: Math.max(0, Math.min(cell.left - box.left, s.clientWidth - width - 8)) + s.scrollLeft,
+    };
+    await this.updateComplete;
+    const ta = this.renderRoot.querySelector(".celledit textarea");
+    if (!ta) return;
+    ta.value = typed ?? displayValue(value);
+    this._editor.start = displayValue(value).replace(/\r\n?/g, "\n");   // as a text box has it
+    this._growEditor(ta);
+    ta.focus();
+    if (typed === undefined) ta.select(); else ta.setSelectionRange(ta.value.length, ta.value.length);
+    if (typed === undefined) ta.scrollTop = 0;
+    ta.parentNode.scrollIntoView?.({ block: "nearest" });
+  }
+  // As tall as its text, up to ten lines.
+  _growEditor(ta) {
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, 10 * 16 + 6)}px`;
+  }
+  _editKey(e) {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === "Escape") this._endEdit(false);
+    else if (e.key === "Enter" && !e.shiftKey) this._endEdit(true, 1, 0);
+    else if (e.key === "Tab") this._endEdit(true, 0, e.shiftKey ? -1 : 1);
+    else return;
+    e.preventDefault();
+  }
+  // Losing focus keeps what was typed; it's still only waiting, not saved.
+  _endEdit(keep, down = 0, right = 0, value) {
+    const ed = this._editor;
+    if (!ed) return;
+    const { value: text } = this.renderRoot.querySelector(".celledit textarea");
+    this._editor = null;
+    if (value !== undefined) this._edit([[ed.i, ed.c, value]]);
+    else if (keep && text !== ed.start) this._edit([[ed.i, ed.c, parseInput(text, this.result.rows[ed.i][ed.c], this.editing.types[ed.c])]]);
+    if (down || right || !keep || value !== undefined) {
+      const r = clamp(ed.r + down, 0, this._shown.length - 1), c = clamp(ed.c + right, 0, this.result.columns.length - 1);
+      this._sel = { r, c, r2: r, c2: c };
+      this._reveal(r, c);
+      this._scroller.focus({ preventScroll: true });
+    }
+  }
+  _edit(changes) {
+    for (const [i, c, value] of changes) setEdit(this.result, i, c, value);
+    this._edited();
+  }
+  _edited() {
+    this.requestUpdate();
+    this.dispatchEvent(new CustomEvent("edits-change"));
+  }
+  _clearCells() {
+    const b = this._box, changes = [];
+    for (let r = b.top; r <= b.bottom; r++) {
+      for (let c = b.left; c <= b.right; c++) if (this._editable(r, c)) changes.push([this._shown[r], c, null]);
+    }
+    if (changes.length) this._edit(changes); else this._say("Those cells can't be edited.", true);
+  }
+  _undoEdit() {
+    const last = [...(this.result.edits?.keys() ?? [])].at(-1);
+    if (last === undefined) return;
+    this.result.edits.delete(last);
+    this._edited();
+  }
+  _discard() { this.result.edits.clear(); this._edited(); }
+
+  _renderEdits() {
+    const edits = this.result.edits;
+    if (!edits?.size) return "";
+    const rows = new Set([...edits.keys()].map((k) => k.split(":")[0])).size;
+    return html`<div class="edits" role="status">
+      <span>${plural(edits.size, "cell")} changed in ${plural(rows, "row")}, not saved yet.</span>
+      <button class="go" @click=${() => this.dispatchEvent(new CustomEvent("preview-edits"))}>Preview changes</button>
+      <button @click=${() => this._discard()}>Discard</button></div>`;
+  }
+  _renderEditor() {
+    const ed = this._editor;
+    if (!ed) return "";
+    const [label, value] = ed.value === null ? ["Set to empty text", ""] : ["Set to NULL", null];
+    return html`<div class="celledit" style="top:${ed.top}px;left:${ed.left}px;width:${ed.width}px" @pointerdown=${(e) => e.stopPropagation()}>
+      <textarea rows="1" spellcheck="false" aria-label=${`Edit ${this.result.columns[ed.c]}`} placeholder=${ed.value === null ? "NULL" : ""}
+        @keydown=${(e) => this._editKey(e)} @input=${(e) => this._growEditor(e.target)} @blur=${() => this._endEdit(true)}></textarea>
+      <div><span>Enter keeps · Shift+Enter new line · Esc cancels</span>
+        <button @pointerdown=${(e) => e.preventDefault()} @click=${() => this._endEdit(true, 0, 0, value)}>${label}</button></div>
+    </div>`;
+  }
+
   _open(r, c) {
     const row = this.result.rows[this._shown[r]];
     if (!row || c < 0) return;
@@ -254,13 +380,13 @@ class ResultGrid extends LitElement {
   // What "Copy as" covers: the selection if there's more than a cell of it,
   // otherwise every row shown.
   _picked(always = false) {
-    const { columns, rows } = this.result, b = this._box;
+    const { columns } = this.result, b = this._box, row = (i) => editedRow(this.result, i);
     if (!b || (!always && b.top === b.bottom && b.left === b.right)) {
-      return { columns, rows: this._shown.map((i) => rows[i]), all: true };
+      return { columns, rows: this._shown.map(row), all: true };
     }
     return {
       columns: columns.slice(b.left, b.right + 1),
-      rows: this._shown.slice(b.top, b.bottom + 1).map((i) => rows[i].slice(b.left, b.right + 1)),
+      rows: this._shown.slice(b.top, b.bottom + 1).map((i) => row(i).slice(b.left, b.right + 1)),
     };
   }
   _copyEvent(e) {
@@ -295,7 +421,9 @@ class ResultGrid extends LitElement {
     return html`
       <div class="bar">
         <span class="meta">${narrowed ? `${total.toLocaleString("en")} of ` : ""}${plural(rowCount, "row")} · ${ms}ms${capped
-          ? html` · <b title="Sorting, filtering and Copy work on the rows loaded here. To cover the whole result, put ORDER BY or WHERE in the query, or export it.">first ${rows.length.toLocaleString("en")} loaded</b>` : ""}</span>
+          ? html` · <b title="Sorting, filtering and Copy work on the rows loaded here. To cover the whole result, put ORDER BY or WHERE in the query, or export it.">first ${rows.length.toLocaleString("en")} loaded</b>` : ""}${!this.editing || !rows.length ? ""
+          : this.editing.table ? " · double-click a cell to edit"
+          : html` · <span class="why" title=${this.editing.reason}>can't be edited</span>`}</span>
         ${rows.length ? html`
           <input class="search" type="search" placeholder="Find in results" aria-label="Find in results"
             .value=${search} @input=${(e) => this._change({ search: e.target.value })}>
@@ -308,6 +436,7 @@ class ResultGrid extends LitElement {
           ${this._said ? html`<span class="said ${this._said.bad ? "bad" : ""}" role="status">${this._said.text}</span>` : ""}
           ${this._renderCopy()}` : ""}
       </div>
+      ${this._renderEdits()}
       <div class="scroll" tabindex="0" @scroll=${() => this._window()} @keydown=${(e) => this._key(e)}>
         <table class=${this.wrap ? "wrapped" : ""} style="width:${NUM_W + widths.reduce((a, w) => a + w, 0)}px">
           <colgroup><col style="width:${NUM_W}px">${widths.map((w) => html`<col style="width:${w}px">`)}</colgroup>
@@ -329,12 +458,13 @@ class ResultGrid extends LitElement {
                 @input=${(e) => this._filterBy(i, e.target.value)}></th>`)}</tr>` : ""}
           </thead>
           <tbody @pointerdown=${(e) => this._pointerDown(e)}
-            @dblclick=${(e) => { const at = this._cellAt(e.target); if (at) this._open(at.r, at.c); }}>
+            @dblclick=${(e) => { const at = this._cellAt(e.target); if (at) this._openOrEdit(at.r, at.c); }}>
             ${from ? html`<tr class="gap" style="height:${from * ROW_H}px"></tr>` : ""}
-            ${this._shown.slice(from, to).map((i, k) => this._renderRow(rows[i], from + k))}
+            ${this._shown.slice(from, to).map((i, k) => this._renderRow(i, from + k))}
             ${to < total && !this.wrap ? html`<tr class="gap" style="height:${(total - to) * ROW_H}px"></tr>` : ""}
           </tbody>
         </table>
+        ${this._renderEditor()}
         ${rows.length && !total ? html`<p class="none">No rows match.
           <button @click=${() => this._change({ search: "", filters: {} })}>Clear filters</button></p>` : ""}
       </div>`;
@@ -348,13 +478,14 @@ class ResultGrid extends LitElement {
       ${FORMATS.map(([f, label]) => html`<button @click=${() => this._copyAs(f, label)}>${label}</button>`)}</span>`;
   }
 
-  _renderRow(row, r) {
+  _renderRow(i, r) {
+    const row = editedRow(this.result, i), edits = this.result.edits;
     const b = this._box, inRow = b && r >= b.top && r <= b.bottom;
     return html`<tr data-r=${r} class=${r % 2 ? "odd" : ""}>
       <td class="n ${inRow ? "sel" : ""}" data-c="-1">${r + 1}</td>
       ${row.map((v, c) => {
         const cls = [inRow && c >= b.left && c <= b.right ? "sel" : "", this._sel?.r2 === r && this._sel.c2 === c ? "at" : "",
-          v === null ? "null" : this._numeric[c] ? "num" : ""].join(" ");
+          edits?.has(`${i}:${c}`) ? "edited" : "", v === null ? "null" : this._numeric[c] ? "num" : ""].join(" ");
         return html`<td class=${cls} data-c=${c}>${this._text(v)}</td>`;
       })}
     </tr>`;
@@ -383,7 +514,21 @@ class ResultGrid extends LitElement {
     .said { color: #166534; }
     .said.bad { color: #991b1b; }
 
-    .scroll { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 6px;
+    .why { cursor: help; text-decoration: underline dotted; text-underline-offset: 2px; }
+    .edits { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; padding: 4px 8px; border-radius: 6px; flex-shrink: 0;
+      background: var(--amber-bg); border: 1px solid var(--amber-border); color: var(--amber-ink); }
+    .edits .go { background: var(--amber); border-color: var(--amber); color: #fff; }
+    td.edited, .odd td.edited, tr:hover td.edited { background: var(--amber-bg); color: var(--amber-ink); }
+    td.edited.sel, tr:hover td.edited.sel { background: #fcd34d; }
+    .celledit { position: absolute; z-index: 3; background: #fff; border: 1px solid #2563eb; border-radius: 4px;
+      box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .celledit textarea { display: block; width: 100%; padding: 3px 7px; border: 0; outline: 0; resize: vertical; line-height: 16px;
+      border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--ink); }
+    .celledit div { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 3px 4px 3px 7px; font-size: 10px;
+      color: var(--muted); border-top: 1px solid var(--border); }
+    .celledit button { padding: 1px 6px; white-space: nowrap; }
+
+    .scroll { position: relative; flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 6px;
       overflow-anchor: none; }
     .scroll:focus { outline: none; border-color: #64748b; }
     table { table-layout: fixed; border-collapse: separate; border-spacing: 0;

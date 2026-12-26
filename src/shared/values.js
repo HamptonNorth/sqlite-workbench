@@ -33,6 +33,28 @@ export function displayValue(v) {
   return String(v);
 }
 
+/** The value as SQL that evaluates to it again. */
+export function sqlLiteral(v) {
+  if (v === null || v === undefined) return "NULL";
+  if (v.$blob !== undefined) return `x'${v.$blob}'`;
+  if (v.$num !== undefined) return v.$num === "Inf" ? "9e999" : v.$num === "-Inf" ? "-9e999" : v.$num;
+  if (typeof v === "number") return String(v);
+  // SQL text ends at a NUL character, so a string holding one goes in as bytes.
+  return v.includes("\0") ? `CAST(x'${hex(new TextEncoder().encode(v))}' AS TEXT)` : `'${v.replaceAll("'", "''")}'`;
+}
+
+/** The other way from encodeValue: something bun:sqlite can bind. Not for blobs. */
+export function decodeValue(v) {
+  if (v === null || typeof v === "string" || (typeof v === "number" && Number.isFinite(v))) return v;
+  if (v?.$num === "Inf") return Infinity;
+  if (v?.$num === "-Inf") return -Infinity;
+  if (typeof v?.$num === "string" && /^-?\d+$/.test(v.$num)) {
+    const n = BigInt(v.$num);
+    if (BigInt.asIntN(64, n) === n) return n;
+  }
+  throw new Error("That kind of value can't be edited here.");
+}
+
 // ---- CSV / text export -----------------------------------------------------
 // Rows are arrays in column order, never objects: a join may well return two
 // columns with the same name.

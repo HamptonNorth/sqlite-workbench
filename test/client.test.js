@@ -253,3 +253,117 @@ test("history is kept in the tab, searchable, and reopens without running", asyn
   expect(editor.sql).toBe("SELECT * FROM nope");
   expect([el._tabs.length, runs, $(".history")]).toEqual([2, 4, null]);
 });
+
+// ---- editing cells, plans and snapshots ---------------------------------------
+const CATALOG = { tables: { t: { type: "table", columns: [{ name: "id", type: "INTEGER", pk: true }, { name: "note", type: "TEXT" }] } } };
+async function editable(replies = {}) {
+  const posted = [];
+  let rows = [[1, "one"], [2, "two"]];
+  const m = await mount({
+    "/catalog": () => answer(CATALOG),
+    "/run": () => read(["id", "note"], rows, { origins: [{ table: "t", column: "id" }, { table: "t", column: "note" }] }),
+    "/edit": (body) => {
+      posted.push(body);
+      if (body.commit) rows = [[1, "stored"], [2, "two"]];
+      return answer({ mode: "write", committed: !!body.commit, rowsAffected: 1, sideChanges: 0, statements: ["UPDATE …"], message: "done" });
+    },
+    ...replies,
+  });
+  await m.type("SELECT * FROM t");
+  await m.ctrlEnter();
+  const g = m.$("wb-grid").shadowRoot;
+  const cell = (r, c) => g.querySelector(`tr[data-r="${r}"] td[data-c="${c}"]`);
+  const key = async (k, init) => {
+    const at = g.querySelector(".celledit textarea") ?? g.querySelector(".scroll");
+    at.dispatchEvent(new window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...init }));
+    await m.settle();
+  };
+  const enter = async (r, c, text) => {
+    cell(r, c).dispatchEvent(new window.Event("dblclick", { bubbles: true }));
+    await m.settle();
+    g.querySelector(".celledit textarea").value = text;
+    await key("Enter");
+  };
+  const inGrid = (label) => [...g.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+  return { ...m, posted, g, cell, key, enter, inGrid };
+}
+
+test("an edited cell waits, is previewed, and only then committed", async () => {
+  const { el, posted, settle, $, button, enter, cell, inGrid } = await editable();
+  await enter(0, 1, "uno");
+  expect([cell(0, 1).textContent, cell(0, 1).classList.contains("edited")]).toEqual(["uno", true]);
+  expect(posted).toEqual([]);
+
+  inGrid("Preview changes").click();
+  await settle();
+  const sent = { table: "t", key: ["id"], edits: [{ key: [1], set: [["note", "one", "uno"]] }], db: "/x/app.db" };
+  expect(posted).toEqual([sent]);
+  expect($(".review").textContent).toContain("uno");
+  button("Commit").click();
+  await settle();
+  expect(posted[1]).toEqual({ ...sent, commit: true });
+  expect([$(".review"), el._unsaved, el._error]).toEqual([null, 0, ""]);
+  expect($("wb-grid").shadowRoot.querySelector('tr[data-r="0"] td[data-c="1"]').textContent).toBe("stored");   // as the database has it
+});
+
+test("edits survive a failed commit, and nothing drops them without asking", async () => {
+  const { el, settle, button, enter, cell, inGrid, ctrlEnter, $ } = await editable({
+    "/edit": ({ commit }) => commit ? answer({ error: "row changed" }, false) : answer({ rowsAffected: 1, sideChanges: 0, statements: [] }),
+  });
+  await enter(1, 1, "dos");
+  inGrid("Preview changes").click(); await settle();
+  button("Commit").click(); await settle();
+  expect([el._error, el._unsaved]).toEqual(["row changed", 1]);
+
+  const asked = [];
+  globalThis.confirm = (q) => { asked.push(q); return false; };
+  try {
+    await ctrlEnter();
+    expect(cell(1, 1).textContent).toBe("dos");
+    $(".addtab").click(); await settle();                          // a new tab leaves them be
+    expect(el._unsaved).toBe(1);
+    el._closeTab(el._tabs[0].id); await settle();
+    expect([el._tabs.length, asked.length]).toEqual([2, 2]);
+    expect(asked[0]).toContain("1 edited cell");
+  } finally { delete globalThis.confirm; }
+});
+
+test("Escape, Delete, typing over, and undo in the grid", async () => {
+  const { el, enter, key, g, cell } = await editable();
+  await enter(0, 1, "one");                                        // unchanged
+  expect(el._unsaved).toBe(0);
+  await key("x");                                                  // Enter moved down a row
+  expect(g.querySelector(".celledit textarea").value).toBe("x");
+  await key("Escape");
+  expect([el._unsaved, g.querySelector(".celledit")]).toEqual([0, null]);
+  await key("Delete");
+  expect([cell(1, 1).textContent, el._unsaved]).toEqual(["null", 1]);
+  await key("z", { ctrlKey: true });
+  expect([cell(1, 1).textContent, el._unsaved]).toEqual(["two", 0]);
+});
+
+test("a read-only workbench offers neither editing nor snapshots", async () => {
+  const { el, g, cell, settle, button } = await editable({ "/capabilities": () => answer({ canWrite: false, database: { path: "/x/app.db" } }) });
+  cell(0, 1).dispatchEvent(new window.Event("dblclick", { bubbles: true }));
+  await settle();
+  expect(g.querySelector(".celledit")).toBeNull();
+  expect(el._cellView.value).toBe("one");
+  expect(button("Snapshots")).toBeUndefined();
+});
+
+test("restoring a snapshot shows what it would change first", async () => {
+  const posted = [];
+  const file = "before-1.sqlite";
+  const { el, settle, $, button } = await mount({
+    "/snapshots": () => answer({ snapshots: [{ file, at: "2026-01-01T00:00:00.000Z", size: 9000, before: { sql: "DELETE FROM t", rows: 3 } }] }),
+    "/snapshots/compare": () => answer({ tables: [{ name: "t", now: 0, then: 3, removed: 0, returned: 3 }], others: [] }),
+    "/snapshots/restore": (b) => { posted.push(b); return answer({ restored: file, snapshot: "s" }); },
+  });
+  button("Snapshots").click(); await settle();
+  expect(button("Restore this snapshot")).toBeUndefined();
+  $(".snaps button").click(); await settle();
+  expect($(".snapinfo").textContent).toContain("3 put back (0 → 3 rows)");
+  button("Restore this snapshot").click(); await settle();
+  expect(posted).toEqual([{ file, db: "/x/app.db" }]);
+  expect(el._notice).toContain("Restored");
+});

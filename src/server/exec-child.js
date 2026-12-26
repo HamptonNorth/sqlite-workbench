@@ -2,17 +2,20 @@
 // { status, body } as JSON on stdout, exits. Started by exec.js.
 //
 //   { op: "run",    dbPath, write, sql, commit, who }
+//   { op: "edit",   dbPath, write, table, key, edits, commit, who }
 //   { op: "export", dbPath, sql, format }
+//   { op: "compare", dbPath, file }          a snapshot with the database now
+//   { op: "restore", dbPath, write, file, who }
 //
 // `write` is false for a read-only user, so this process then never opens a
 // writable connection at all - the boundary described in sqlite.js.
 
 import { openSqlite } from "./sqlite.js";
 import { openSidecar } from "./sidecar.js";
-import { handleRun, handleExport } from "./core.js";
+import { handleRun, handleEdit, handleExport, handleCompareSnapshot, handleRestore } from "./core.js";
 
 const job = await Bun.stdin.json();
-const write = job.op === "run" && job.write === true;
+const write = ["run", "edit", "restore"].includes(job.op) && job.write === true;
 
 // Ctrl+C in the terminal reaches this process too. Let a write finish and be
 // audited rather than dying part-way.
@@ -20,19 +23,23 @@ if (write) process.on("SIGINT", () => {});
 
 const sqlite = openSqlite({ dbPath: job.dbPath, write });
 const sidecar = openSidecar(job.dbPath);
+const by = {
+  canWrite: write,
+  who: job.who ?? null,
+  // Audited here, straight after the commit, so the record doesn't depend on the
+  // server still being there to receive the answer.
+  onExecute: sidecar.appendAudit,
+};
+const commit = job.commit === true;
 let result;
 try {
-  result = job.op === "export"
-    ? handleExport(sqlite, job)
-    : handleRun(sqlite, {
-        sql: job.sql,
-        commit: job.commit === true,
-        canWrite: write,
-        who: job.who ?? null,
-        // Audited here, straight after the commit, so the record doesn't depend
-        // on the server still being there to receive the answer.
-        onExecute: sidecar.appendAudit,
-      });
+  switch (job.op) {
+    case "export": result = handleExport(sqlite, job); break;
+    case "compare": result = handleCompareSnapshot(sqlite, { file: job.file, log: sidecar.snapshotLog() }); break;
+    case "restore": result = await handleRestore(sqlite, { file: job.file, log: sidecar.snapshotLog(), ...by }); break;
+    case "edit": result = handleEdit(sqlite, { table: job.table, key: job.key, edits: job.edits, commit, ...by }); break;
+    default: result = handleRun(sqlite, { sql: job.sql, commit, ...by });
+  }
 } finally {
   sqlite.close();
   sidecar.close();

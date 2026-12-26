@@ -21,10 +21,12 @@ import { LitElement, html, css } from "lit";
 import { guard } from "lit/directives/guard.js";
 import { createEditor } from "./editor.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
-import { formatTable } from "../shared/values.js";
+import { displayValue, formatTable } from "../shared/values.js";
 import { historyEntry } from "../shared/history.js";
 import { loadHistory, addHistory, clearHistory, searchHistory } from "./history.js";
 import { copyText } from "./clipboard.js";
+import { collectEdits, editPlan } from "./edits.js";
+import { readPlan } from "./plan.js";
 import { newView } from "./grid.js";   // also registers <wb-grid>
 
 // LIMIT put into the SELECT when you browse a table from the ↳ link. Well under
@@ -133,6 +135,9 @@ class SqlWorkbench extends LitElement {
     _picked:   { state: true },   // [{ table, column }] ticked there, in order
     _version:  { state: true },   // server version string, for the header
     _job:      { state: true },   // { id, slow, cancelling } the run or export under way | null
+    _review:   { state: true },   // { body, changes, r } edits previewed, about to be committed | null
+    _plan:     { state: true },   // { steps, sql } the query plan on show | null
+    _snaps:    { state: true },   // { list, open, diff, error } the snapshots window | null
     _history:  { state: true },   // { entries, search } while its window is open | null
   };
 
@@ -178,6 +183,9 @@ class SqlWorkbench extends LitElement {
     this._editor = null;        // created on first render, once there's a shadow root
     this._job = null;
     this._history = null;
+    this._review = null;
+    this._plan = null;
+    this._snaps = null;
     this._serverHistory = false;  // set from /capabilities: --history
     this._gridViews = new Map(); // tab id -> how its grid is sorted, filtered and sized
     this._dbPath = undefined;   // the database this page is showing
@@ -194,20 +202,25 @@ class SqlWorkbench extends LitElement {
     this._onResize = () => this._measure();
     window.addEventListener("resize", this._onResize);
     this._onEscape = (e) => {
-      if (e.key !== "Escape" || !(this._cellView || this._history)) return;
-      if (this._cellView) this._cellView = null; else this._history = null;
+      if (e.key !== "Escape") return;
+      if (this._cellView) this._cellView = null;
+      else if (this._busy) return;                 // a commit or restore is under way
+      else this._review = this._plan = this._snaps = this._history = null;
     };
     window.addEventListener("keydown", this._onEscape);
     // Closing the browser tab doesn't reliably run disconnectedCallback, and a
     // debounced save in flight would be lost. pagehide is the one that fires.
     this._onHide = () => this._flushTabState();
     window.addEventListener("pagehide", this._onHide);
+    this._onLeave = (e) => { if (this._unsaved) e.preventDefault(); };
+    window.addEventListener("beforeunload", this._onLeave);
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     if (this._onResize) window.removeEventListener("resize", this._onResize);
     if (this._onHide) window.removeEventListener("pagehide", this._onHide);
+    if (this._onLeave) window.removeEventListener("beforeunload", this._onLeave);
     if (this._onEscape) window.removeEventListener("keydown", this._onEscape);
     this._persist();
     this._flushTabState();
@@ -282,6 +295,13 @@ class SqlWorkbench extends LitElement {
   get _isSql() { return this._tab?.kind === "sql"; }
   // The last result, only while its own tab is showing.
   get _shown() { return this._result?.tabId === this._active ? this._result : null; }
+  // Cells edited but not committed. They belong to the one result we hold, so
+  // anything about to replace that asks first.
+  get _unsaved() { return this._result?.edits?.size ?? 0; }
+  _mayDiscard() {
+    const n = this._unsaved;
+    return !n || confirm(`Discard ${n} edited cell${n === 1 ? "" : "s"} that ${n === 1 ? "hasn't" : "haven't"} been saved?`);
+  }
   // A previewed write that may be committed: only while the editor still holds
   // exactly the SQL that was previewed.
   get _pending() {
@@ -361,6 +381,7 @@ class SqlWorkbench extends LitElement {
       e.target.value = this._connectValue();
       return;
     }
+    if (!this._mayDiscard()) { e.target.value = this._connectValue(); return; }
     if (val.startsWith("local:")) this._connectTo(val.slice("local:".length));
   }
 
@@ -403,7 +424,6 @@ class SqlWorkbench extends LitElement {
     t.name = `Browse ${t.id}`;
     this._tabs = [...this._tabs, t];
     this._active = t.id;
-    this._result = null;
   }
 
   // ---- picking columns ---------------------------------------------------------
@@ -433,7 +453,6 @@ class SqlWorkbench extends LitElement {
     const t = sqlTab(write(this._picked, this._catalog, { limit: BROWSE_LIMIT }));
     this._tabs = [...this._tabs, t];
     this._active = t.id;
-    this._result = null;
     this._picked = [];
     this.updateComplete.then(() => this._editor.focus());   // ready to fill in or run
   }
@@ -475,9 +494,13 @@ class SqlWorkbench extends LitElement {
   _patchTab(patch) {
     this._tabs = this._tabs.map((t) => (t.id === this._active ? { ...t, ...patch } : t));
   }
-  _addTab() { const t = sqlTab(); this._tabs = [...this._tabs, t]; this._active = t.id; this._result = null; }
+  _addTab() { const t = sqlTab(); this._tabs = [...this._tabs, t]; this._active = t.id; }
   _closeTab(id) {
     if (this._tabs.length === 1) return;
+    if (this._result?.tabId === id) {
+      if (!this._mayDiscard()) return;
+      this._result = null;
+    }
     const i = this._tabs.findIndex((t) => t.id === id);
     this._tabs = this._tabs.filter((t) => t.id !== id);
     this._gridViews.delete(id);
@@ -575,6 +598,7 @@ class SqlWorkbench extends LitElement {
     const { id: tabId, sql } = this._tab;
     if (this._busy || !this._isSql || !sql.trim()) return;
     if (commit && !this._pending) return;
+    if (!this._mayDiscard()) return;
     const db = this._dbPath, started = Date.now();
     const remember = (outcome) => { if (!this._serverHistory) addHistory(db, historyEntry(sql, outcome, started)); };
     this._error = ""; this._notice = ""; this._busy = true; this._result = null;
@@ -592,6 +616,152 @@ class SqlWorkbench extends LitElement {
       if (e.code !== "db_changed") remember({ error: e.message, code: e.code });
     }
     finally { this._busy = false; }
+  }
+
+  // ---- editing cells ----------------------------------------------------------
+  // The grid collects edits; here they're previewed, and committed only from the
+  // window showing that preview - so what's committed is what was looked at.
+  async _previewEdits(plan) {
+    const r = this._shown;
+    if (this._busy || !r?.edits?.size) return;
+    const { body, changes } = collectEdits(r, plan);
+    this._error = ""; this._notice = ""; this._busy = true;
+    try {
+      const preview = await this._post("/edit", { ...body, db: this._dbPath });
+      this._review = { body, changes, preview, result: r, db: this._dbPath };
+    } catch (e) { this._error = e.message; }
+    finally { this._busy = false; }
+  }
+  async _commitEdits() {
+    const v = this._review;
+    if (this._busy || !v) return;
+    this._busy = true;
+    try {
+      const done = await this._post("/edit", { ...v.body, commit: true, db: v.db });
+      v.result.edits.clear();
+      this._notice = done.message;
+      this._loadTables(); this._loadCatalog();
+      // Show what the database holds now: triggers and column types have a say too.
+      const r = await this._send("/run", { sql: v.result.sql, commit: false, db: v.db });
+      if (this._result === v.result) this._result = { ...r, sql: v.result.sql, tabId: v.result.tabId, keepPlace: true };
+    } catch (e) { this._failed(e); }
+    finally { this._busy = false; this._review = null; }
+  }
+
+  _renderReview() {
+    const v = this._review;
+    if (!v) return "";
+    const value = (x) => (x === null ? html`<i>NULL</i>` : x === "" ? html`<i>empty</i>` : displayValue(x));
+    const { rowsAffected: rows, sideChanges: side, statements } = v.preview;
+    const close = () => { if (!this._busy) this._review = null; };
+    return html`
+      <div class="modal" @click=${close}>
+        <div class="dialog wide" role="dialog" aria-label="Review changes" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead"><h3>Review changes to ${v.body.table}</h3><span class="spacer"></span>
+            <button class="link" @click=${close}>Close</button></div>
+          <p class="dbody">${rows} row${rows === 1 ? "" : "s"} would change${side ? html`, <b>plus ${side} more via triggers or cascades</b>` : ""}. Nothing is saved yet.</p>
+          <div class="review">
+            <table><thead><tr><th>Row</th><th>Column</th><th>Now</th><th>Becomes</th></tr></thead>
+              <tbody>${v.changes.map((c) => html`<tr><td>${c.row}</td><td>${c.column}</td><td class="was">${value(c.was)}</td>
+                <td class="now">${value(c.now)}${c.warning ? html` <span class="warn">${c.warning}</span>` : ""}</td></tr>`)}</tbody></table>
+            <details><summary>SQL</summary><pre class="ddl">${statements.join("\n")}</pre></details>
+          </div>
+          <div class="dfoot"><span class="muted">A snapshot is taken first, so this can be undone.</span><span class="spacer"></span>
+            <button class="btn" ?disabled=${this._busy} @click=${close}>Keep editing</button>
+            <button class="btn commit" ?disabled=${this._busy} @click=${() => this._commitEdits()}>${this._busy ? "Committing…" : "Commit"}</button></div>
+        </div>
+      </div>`;
+  }
+
+  // ---- query plan -------------------------------------------------------------
+  async _explain() {
+    const { sql } = this._tab;
+    if (this._busy || !this._isSql || !sql.trim()) return;
+    this._error = ""; this._notice = "";
+    try {
+      const { steps } = await this._post("/explain", { sql });
+      this._plan = { sql, steps: readPlan(steps, sql, this._catalog, this._tables) };
+    } catch (e) { this._error = e.message; }
+  }
+
+  _renderPlan() {
+    const p = this._plan;
+    if (!p) return "";
+    return html`
+      <div class="modal" @click=${() => { this._plan = null; }}>
+        <div class="dialog wide" role="dialog" aria-label="Query plan" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead"><h3>Query plan</h3><span class="muted">how SQLite would run this; it hasn't been run</span><span class="spacer"></span>
+            <button class="link" @click=${() => { this._plan = null; }}>Close</button></div>
+          ${p.steps.length ? html`<ol class="plan">${p.steps.map((s) => html`
+            <li class=${s.slow ? "slow" : ""} style="margin-left:${s.depth * 22}px"><code>${s.detail}</code>${s.note ? html`<div>${s.note}</div>` : ""}</li>`)}</ol>
+            ${p.steps.some((s) => s.slow) ? html`<p class="dbody muted planfoot">Highlighted steps are the ones likely to be slow on a big table.</p>` : ""}`
+            : html`<p class="dbody muted planfoot">SQLite has no steps to show for this statement: it doesn't search any tables.</p>`}
+        </div>
+      </div>`;
+  }
+
+  // ---- snapshots --------------------------------------------------------------
+  async _openSnapshots() {
+    this._error = ""; this._notice = "";
+    try { this._snaps = { list: (await this._get("/snapshots")).snapshots, open: null, diff: null, error: "" }; }
+    catch (e) { this._error = e.message; }
+  }
+  async _compareSnapshot(file) {
+    this._snaps = { ...this._snaps, open: file, diff: null, error: "" };
+    let found;
+    try { found = { diff: await this._post("/snapshots/compare", { file, db: this._dbPath }) }; }
+    catch (e) { found = { error: `Could not compare it: ${e.message}` }; }
+    if (this._snaps?.open === file) this._snaps = { ...this._snaps, ...found };   // not if they've moved on
+  }
+  async _restore(file) {
+    if (this._busy || !this._mayDiscard()) return;
+    this._busy = true;
+    try {
+      const at = this._snaps.list.find((s) => s.file === file).at;
+      await this._post("/snapshots/restore", { file, db: this._dbPath });
+      this._snaps = null;
+      this._result = null;                          // rows from before
+      this._notice = `Restored to how it was at ${new Date(at).toLocaleString()}. To undo this, restore the newest snapshot.`;
+      await Promise.all([this._loadTables(), this._loadCatalog(), this._loadSnippets()]);
+    } catch (e) { this._snaps = { ...this._snaps, error: e.message }; }
+    finally { this._busy = false; }
+  }
+
+  _renderSnapshots() {
+    const v = this._snaps;
+    if (!v) return "";
+    const close = () => { if (!this._busy) this._snaps = null; };
+    const n = (x) => x.toLocaleString("en");
+    const what = (t) => t.now === null ? `the table comes back, with ${n(t.then)} rows`
+      : t.then === null ? html`<b>the table is removed</b>, with its ${n(t.now)} rows`
+      : t.columnsDiffer ? `its columns go back to how they were (${n(t.now)} → ${n(t.then)} rows)`
+      : [t.returned && `${n(t.returned)} put back`, t.removed && `${n(t.removed)} removed`].filter(Boolean).join(", ") + ` (${n(t.now)} → ${n(t.then)} rows)`;
+    const diff = (d) => d.tables.length || d.others.length ? html`
+      <p>Restoring would change:</p>
+      <ul>${d.tables.map((t) => html`<li><code>${t.name}</code> ${what(t)}</li>`)}
+        ${d.others.map((o) => html`<li><code>${o}</code> goes back to how it was</li>`)}</ul>
+      <p class="muted">An edited row counts as one removed and one put back.</p>` : html`<p>The database is the same as this snapshot.</p>`;
+    return html`
+      <div class="modal" @click=${close}>
+        <div class="dialog wide" role="dialog" aria-label="Snapshots" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead"><h3>Snapshots</h3><span class="muted">taken just before each committed change; the last 10 are kept</span><span class="spacer"></span>
+            <button class="link" @click=${close}>Close</button></div>
+          <ul class="history snaps">
+            ${v.list.map((s) => html`<li>
+              <button aria-expanded=${v.open === s.file} ?disabled=${this._busy}
+                @click=${() => (v.open === s.file ? (this._snaps = { ...v, open: null }) : this._compareSnapshot(s.file))}>
+                <span class="histmeta">${new Date(s.at).toLocaleString()} · ${n(Math.ceil(s.size / 1024))} KB · before:</span>
+                <code>${s.before?.sql.slice(0, 600) ?? "a change that wasn't recorded"}</code></button>
+              ${v.open !== s.file ? "" : html`<div class="snapinfo">
+                ${v.error ? html`<div class="banner err">${v.error}</div>` : v.diff ? diff(v.diff) : html`<p class="muted">Comparing…</p>`}
+                ${v.diff || v.error ? html`
+                  <p><b>Everything changed since then is undone</b>, including changes made by your app. The database as it is now is snapshotted first.</p>
+                  <button class="btn commit" ?disabled=${this._busy} @click=${() => this._restore(s.file)}>${this._busy ? "Restoring…" : "Restore this snapshot"}</button>` : ""}
+              </div>`}</li>`)}
+          </ul>
+          ${v.list.length ? "" : html`<p class="dbody muted planfoot">None yet. One is taken each time you commit a change.</p>`}
+        </div>
+      </div>`;
   }
 
   // ---- history --------------------------------------------------------------
@@ -616,7 +786,6 @@ class SqlWorkbench extends LitElement {
     const t = sqlTab(entry.sql);
     this._tabs = [...this._tabs, t];
     this._active = t.id;
-    this._result = null;
     this._history = null;
     this.updateComplete.then(() => this._editor.focus());
   }
@@ -680,7 +849,6 @@ class SqlWorkbench extends LitElement {
     const t = { ...sqlTab(s.sql), name: s.name, snippetId: s.id };
     this._tabs = [...this._tabs, t];
     this._active = t.id;
-    this._result = null;
   }
 
   async _deleteSnippet(s) {
@@ -756,6 +924,8 @@ class SqlWorkbench extends LitElement {
           <span class="badge ${this._canWrite ? "rw" : "ro"}">${this._canWrite ? "read / write" : "read-only"}</span>
           ${this._renderConnect()}
           <span class="spacer"></span>
+          ${this._canWrite ? html`<button class="link" title="Put the database back to how it was before a committed change"
+            @click=${() => this._openSnapshots()}>Snapshots</button>` : ""}
           <button class="link" title="Download a Markdown document of selected tables' CREATE statements"
             @click=${() => this._openSchemaDoc()}>Document schema</button>
         </div>
@@ -820,6 +990,8 @@ class SqlWorkbench extends LitElement {
           <button class="btn" ?disabled=${!this._isSql || !tab.sql?.trim()}
             title="Pretty-print this SQL (Ctrl+Z undoes it)" @click=${() => this._format()}>Format</button>
           <button class="btn" ?disabled=${this._busy || !this._isSql} @click=${() => this._check()}>Check</button>
+          <button class="btn" ?disabled=${this._busy || !this._isSql || !tab.sql?.trim()}
+            title="Show how SQLite would run this, without running it" @click=${() => this._explain()}>Explain</button>
           <button class="btn primary" ?disabled=${this._busy || !this._isSql || !tab.sql?.trim()}
             title="Run (Ctrl+Enter)"
             @click=${() => this._run(false)}>${this._busy ? "Running…" : "Run"}</button>
@@ -842,9 +1014,12 @@ class SqlWorkbench extends LitElement {
             : ""}
         </div>
 
-        ${guard([this._shown, this._pending, this._wrapCells], () => this._renderResult())}
+        ${guard([this._shown, this._pending, this._wrapCells, this._catalog, this._canWrite], () => this._renderResult())}
         ${this._renderCellModal()}
         ${this._renderHistory()}
+        ${this._renderReview()}
+        ${this._renderPlan()}
+        ${this._renderSnapshots()}
         ${this._renderSchemaDoc()}
         ${this._renderProjectInfo()}
       </section>
@@ -1028,7 +1203,9 @@ class SqlWorkbench extends LitElement {
   _renderGrid(r) {
     let view = this._gridViews.get(r.tabId);
     if (!view) this._gridViews.set(r.tabId, view = newView());
-    return html`<wb-grid .result=${r} .view=${view} .context=${() => ({ sql: r.sql, catalog: this._catalog })} ?wrap=${this._wrapCells}
+    const editing = this._canWrite && r.mode === "read" ? editPlan(r, r.sql, this._catalog) : null;
+    return html`<wb-grid .result=${r} .view=${view} .editing=${editing} .context=${() => ({ sql: r.sql, catalog: this._catalog })} ?wrap=${this._wrapCells}
+      @edits-change=${() => this.requestUpdate()} @preview-edits=${() => this._previewEdits(editing)}
       @open-cell=${(e) => { this._cellView = e.detail; }}
       @wrap-change=${(e) => { this._wrapCells = e.detail; }}></wb-grid>`;
   }
@@ -1254,6 +1431,30 @@ class SqlWorkbench extends LitElement {
     .kind.preview { background: var(--amber-bg); color: var(--amber-ink); }
     .kind.error { background: #fef2f2; color: #991b1b; }
     .dbody.histfoot { margin: 0; padding: 8px 12px; border-top: 1px solid var(--border); }
+
+    .review { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px; font-size: 12px; }
+    .review table { border-collapse: collapse; width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .review th { text-align: left; font-weight: 500; color: var(--muted); }
+    .review th, .review td { padding: 4px 10px 4px 0; border-bottom: 1px solid var(--border); vertical-align: top;
+      white-space: pre-wrap; overflow-wrap: anywhere; }
+    .review .was { color: #991b1b; }
+    .review .now { color: #166534; }
+    .review .warn { padding: 0 6px; border-radius: 999px; background: var(--amber-bg); color: var(--amber-ink); }
+    .review details { margin-top: 10px; }
+    .review summary { cursor: pointer; color: var(--muted); }
+    .review pre { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .plan { flex: 1; overflow: auto; margin: 0; padding: 10px 12px; list-style: none; font-size: 13px; }
+    .plan li { margin-bottom: 6px; padding: 5px 9px; border-left: 3px solid var(--border-strong); background: #f8fafc; }
+    .plan li.slow { border-left-color: var(--amber); background: var(--amber-bg); }
+    .plan code { padding: 0; background: none; }
+    .plan div { margin-top: 2px; color: var(--dim); }
+    .dbody.planfoot { margin: 0; padding: 8px 12px 12px; }
+    .snaps button[aria-expanded="true"] { background: #f1f5f9; }
+    .snapinfo { padding: 8px 12px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    .snapinfo p { margin: 6px 0; }
+    .snapinfo ul { margin: 6px 0; padding-left: 20px; }
+    .history .snapinfo code { display: inline; padding: 1px 5px; background: rgba(127,127,127,.14); }
+    .history .snapinfo .btn { display: inline-block; width: auto; padding: 6px 12px; border: 1px solid var(--amber); border-radius: 6px; background: var(--amber); }
 
     .modal { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.4);
       display: flex; align-items: center; justify-content: center; padding: 24px; }

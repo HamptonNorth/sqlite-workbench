@@ -2,7 +2,7 @@
 
 import { tokenize, isWord, isPunct, unquoteIdent } from "../shared/sql.js";
 import { scopeAt, findSource } from "./scope.js";
-import { quoteIdent } from "./names.js";
+import { quoteIdent } from "../shared/names.js";
 
 /**
  * @param caret  just after the `*`

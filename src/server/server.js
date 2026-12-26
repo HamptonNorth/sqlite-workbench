@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { readdirSync, existsSync, statSync } from "node:fs";
 import { resolve, join, basename, sep } from "node:path";
 import {
-  handleTables, handleCatalog, handleSchema, handleCheck, isRead,
+  handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
 import { loadProjects, getProject } from "./registry.js";
@@ -323,6 +323,38 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           }
           job.cancel.abort();
           return json({ cancelled: true });
+        }
+
+        // Cells edited in the grid. Like /run: a preview unless `commit` is set.
+        if (method === "POST" && route === "/edit") {
+          const body = await readJson(req);
+          const wrong = wrongDb(conn, body.db);
+          if (wrong) return wrong;
+          srv.timeout(req, 0);
+          return send(await runJob({
+            op: "edit", dbPath: conn.dbPath, table: body.table, key: body.key, edits: body.edits,
+            commit: body.commit === true, write: conn.sqlite.canWrite && canWrite(req), who: whoOf(req),
+          }));
+        }
+
+        if (method === "POST" && route === "/explain") {
+          const { sql } = await readJson(req);
+          return send(handleExplain(conn.sqlite, sql));
+        }
+
+        // ---- snapshots ----
+        if (method === "GET" && route === "/snapshots") {
+          return send(handleListSnapshots(conn.sqlite, conn.sidecar.snapshotLog()));
+        }
+        if (method === "POST" && (route === "/snapshots/compare" || route === "/snapshots/restore")) {
+          const body = await readJson(req);
+          const wrong = wrongDb(conn, body.db);
+          if (wrong) return wrong;
+          srv.timeout(req, 0);
+          const job = { dbPath: conn.dbPath, file: String(body.file ?? "") };
+          return send(route === "/snapshots/compare"
+            ? await runCancellable(req, body.id, { op: "compare", ...job }, true)
+            : await runJob({ op: "restore", ...job, write: conn.sqlite.canWrite && canWrite(req), who: whoOf(req) }));
         }
 
         // ---- query history (opt-in: --history) ----

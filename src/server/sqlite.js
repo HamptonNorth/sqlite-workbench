@@ -16,8 +16,9 @@
 // busy_timeout so a write waits for the app's write instead of erroring.
 
 import { Database } from "bun:sqlite";
-import { resolve, dirname, join } from "node:path";
-import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { DatabaseSync, backup } from "node:sqlite";   // for what bun:sqlite has no equivalent of
+import { resolve, dirname, basename, join } from "node:path";
+import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 export const DEFAULT_SNAPSHOT_KEEP = 10;
@@ -25,6 +26,14 @@ export const DEFAULT_SNAPSHOT_KEEP = 10;
 // Monotonic suffix so two snapshots taken in the same millisecond can't collide
 // on a filename (VACUUM INTO fails if the target already exists).
 let _snapSeq = 0;
+
+// before-<when>-<seq>-<database file>.sqlite. The name matters: databases in one
+// folder share a snapshot folder, and restoring another's would be a disaster.
+// Files from older versions have no database in their name.
+const SNAPSHOT = /^before-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z-\d{4}(?:-(.+))?\.sqlite$/;
+
+const q = (name) => `"${name.replaceAll('"', '""')}"`;
+const str = (s) => `'${s.replaceAll("'", "''")}'`;
 
 // Objects that are plumbing rather than data worth querying. sqlite_% is filtered
 // in SQL; the sidecar workbench file (if it ever lands in the same dir) and these
@@ -109,6 +118,29 @@ export function openSqlite({
     }
   }
 
+  // How SQLite would run a statement, without running it. Also on a throwaway
+  // handle, for the same reason.
+  function plan(sql) {
+    const probe = new Database(path, { readonly: true });
+    try {
+      probe.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
+      return probe.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => ({ id: r.id, parent: r.parent, detail: r.detail }));
+    } finally {
+      probe.close();
+    }
+  }
+
+  // Which table column each result column is read from; null if it's computed.
+  function origins(sql) {
+    const probe = new DatabaseSync(path, { readOnly: true });
+    try {
+      return probe.prepare(sql).columns().map((c) =>
+        (c.database === "main" && c.table && c.column ? { table: c.table, column: c.column } : null));
+    } finally {
+      probe.close();
+    }
+  }
+
   // The read/write handle. Only reachable when the process was started --write,
   // so a read-only deployment can't even open a writable connection.
   let _rw = null;
@@ -133,20 +165,116 @@ export function openSqlite({
   // Runs on the write handle and OUTSIDE any transaction (VACUUM can't run in
   // one); handleRun calls this before BEGIN. Throws if the snapshot can't be
   // taken, so the caller can FAIL CLOSED and not do the risky write.
+  //
+  // Follow it with pruneSnapshots() once the change is in, or dropSnapshot() if
+  // nothing was changed after all: failed attempts mustn't push out real ones.
   function takeSnapshot() {
     mkdirSync(snapDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = join(snapDir, `before-${stamp}-${String(++_snapSeq).padStart(4, "0")}.sqlite`);
-    writeDb().exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
-    try {
-      const old = readdirSync(snapDir)
-        .filter((f) => f.startsWith("before-") && f.endsWith(".sqlite"))
-        .sort();
-      for (const f of old.slice(0, Math.max(0, old.length - snapshotKeep))) {
-        unlinkSync(join(snapDir, f));
-      }
-    } catch { /* pruning is housekeeping - never fail the write over it */ }
+    const file = join(snapDir, `before-${stamp}-${String(++_snapSeq).padStart(4, "0")}-${basename(path)}.sqlite`);
+    writeDb().exec(`VACUUM INTO ${str(file)}`);
     return file;
+  }
+  function pruneSnapshots() {   // this database's only
+    try { for (const s of listSnapshots().slice(snapshotKeep)) unlinkSync(join(snapDir, s.file)); }
+    catch { /* housekeeping - never fail the write over it */ }
+  }
+  function dropSnapshot(file) {
+    try { unlinkSync(file); } catch { /* it's only clutter */ }
+  }
+
+  // This database's snapshots, newest first. `known` holds the names our own audit
+  // trail recorded, which is how one from an older version proves it's ours.
+  function listSnapshots(known = new Set()) {
+    let files;
+    try { files = readdirSync(snapDir); } catch { return []; }
+    return files.sort().reverse().flatMap((file) => {
+      const m = SNAPSHOT.exec(file);
+      if (!m || (m[6] === undefined ? !known.has(file) : m[6] !== basename(path))) return [];
+      return [{ file, at: `${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`, size: statSync(join(snapDir, file)).size }];
+    });
+  }
+
+  function snapshotPath(file, known) {
+    if (!listSnapshots(known).some((s) => s.file === file)) throw new Error("There's no such snapshot of this database.");
+    return join(snapDir, file);
+  }
+
+  // What restoring a snapshot would change, table by table. A row that was edited
+  // since counts once each way: the new version goes, the old one comes back.
+  function compareSnapshot(file, known) {
+    const from = snapshotPath(file, known);
+    const db = new Database(path, { readonly: true });
+    try {
+      db.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
+      db.exec(`ATTACH ${str(from)} AS snap`);
+      const tables = (schema) => new Set(db.query(`PRAGMA ${schema}.table_list`).all()
+        .filter((t) => t.schema === schema && (t.type === "table" || t.type === "virtual") && !t.name.startsWith("sqlite_")).map((t) => t.name));
+      const columns = (schema, t) => db.query(`PRAGMA ${schema}.table_xinfo(${q(t)})`).all().filter((c) => c.hidden !== 1).map((c) => c.name);
+      const count = (sql) => db.query(`SELECT count(*) AS n FROM ${sql}`).get().n;
+
+      const now = tables("main"), then = tables("snap"), out = [];
+      for (const name of [...new Set([...now, ...then])].sort()) {
+        const t = { name, now: null, then: null };
+        if (now.has(name)) t.now = count(`main.${q(name)}`);
+        if (then.has(name)) t.then = count(`snap.${q(name)}`);
+        if (now.has(name) && then.has(name)) {
+          const cols = columns("main", name);
+          if (cols.join("\0") !== columns("snap", name).join("\0")) t.columnsDiffer = true;
+          else {
+            // Byte for byte: a NOCASE column would call 'ann' and 'Ann' the same.
+            const list = cols.map((c) => `${q(c)} COLLATE BINARY`).join(", ");
+            const missing = (a, b) => count(`(SELECT ${list} FROM ${a}.${q(name)} EXCEPT SELECT ${list} FROM ${b}.${q(name)})`);
+            t.removed = missing("main", "snap");
+            t.returned = missing("snap", "main");
+            if (!t.removed && !t.returned && t.now === t.then) continue;
+          }
+        }
+        out.push(t);
+      }
+      const others = (a, b) => db.query(`
+        SELECT type, name FROM (SELECT type, name, sql FROM ${a}.sqlite_master EXCEPT SELECT type, name, sql FROM ${b}.sqlite_master)
+        WHERE type <> 'table' AND name NOT LIKE 'sqlite_%'`).all().map((o) => `${o.type} ${o.name}`);
+      return { tables: out, others: [...new Set([...others("main", "snap"), ...others("snap", "main")])] };
+    } finally {
+      db.close();
+    }
+  }
+
+  // Put a snapshot back, with SQLite's own backup: the whole file changes in one
+  // transaction, and an app that has the database open just sees new contents.
+  // The current state is snapshotted first, so a restore can itself be undone.
+  async function restoreSnapshot(file, known) {
+    const from = snapshotPath(file, known);
+    const db = writeDb();
+    const check = new Database(from, { readonly: true });
+    try {
+      const { quick_check: verdict } = check.query("PRAGMA quick_check").get();
+      if (verdict !== "ok") throw new Error(`That snapshot is damaged, so nothing was restored: ${verdict}`);
+    } finally { check.close(); }
+
+    // Goes up when anyone else commits. If the app writes after our snapshot of
+    // the current state, going ahead would lose that write for good.
+    const version = () => db.query("PRAGMA data_version").get().data_version;
+    const before = version();
+    const undo = takeSnapshot();
+    const source = new DatabaseSync(from, { readOnly: true });
+    try {
+      for (const deadline = Date.now() + busyTimeout; ;) {
+        if (version() !== before) throw new Error("Nothing was restored: something else changed the database at that moment. Try again.");
+        try { await backup(source, path, { rate: -1 }); break; } catch (e) {
+          // Busy, nearly always: the app is part-way through a write.
+          if (Date.now() < deadline) { await Bun.sleep(50); continue; }
+          const why = /not an error/.test(e.message) ? "" : ` (${e.message})`;
+          throw new Error(`Nothing was restored: the database stayed busy, probably because the app is using it${why}. Try again, or stop the app first.`);
+        }
+      }
+    } catch (e) {
+      dropSnapshot(undo);
+      throw e;
+    } finally { source.close(); }
+    pruneSnapshots();
+    return basename(undo);
   }
 
   // Tables + views + row counts, for the sidebar and the "connected: N" page.
@@ -187,7 +315,14 @@ export function openSqlite({
     readonlyDb,
     writeDb,
     inspect,
+    plan,
+    origins,
     takeSnapshot,
+    pruneSnapshots,
+    dropSnapshot,
+    listSnapshots,
+    compareSnapshot,
+    restoreSnapshot,
     listTables,
     close,
   };

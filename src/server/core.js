@@ -8,7 +8,8 @@
 // readonly handle, so SQLite rejects any write that slips past it. Classifying
 // is UX only: a friendly error + choosing read-vs-write intent.
 
-import { encodeValue, isCutBlob, formatRow } from "../shared/values.js";
+import { encodeValue, decodeValue, isCutBlob, formatRow, sqlLiteral } from "../shared/values.js";
+import { quoteIdent } from "../shared/names.js";
 import { splitStatements } from "../shared/sql.js";
 
 // Hard caps so a runaway query can't flood the browser: rows, and (roughly) the
@@ -273,7 +274,15 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
   let read;
   try { read = isRead(sqlite, text); }
   catch (e) { return { status: 400, body: { error: e.message } }; }
-  if (read) return runRead(sqlite, text);
+  if (read) {
+    const result = runRead(sqlite, text);
+    // For someone who may edit: where each column came from, so the grid can tell
+    // which cells stand for something in a table.
+    if (canWrite && result.status === 200) {
+      try { result.body.origins = sqlite.origins(text); } catch { /* then it's just not editable */ }
+    }
+    return result;
+  }
 
   // ---- write path ----
   if (!canWrite) {
@@ -286,11 +295,29 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
     };
   }
 
+  const returnsRows = sqlite.inspect(text).reader;   // RETURNING, or a pragma
+  const done = inTransaction(sqlite, commit, (db) => {
+    if (returnsRows) return collectRows(db, text);
+    // prepare(), not db.run(): it compiles one statement and no more, so
+    // nothing after it - a stray COMMIT, say - could run even if miscounted.
+    const stmt = db.prepare(text);
+    try { stmt.run(); } finally { stmt.finalize(); }
+  });
+  if (done.failed) return done.failed;
+  return wrote(done, { sql: text, commit, who, onExecute, started, extra: done.result });
+}
+
+// ---- writing ---------------------------------------------------------------
+// Always inside a transaction, ROLLED BACK unless commit:true - so a mistyped
+// UPDATE reports what it would change and changes nothing.
+// `work` may return { own }: how many rows it changed itself, when that isn't
+// simply what its last statement did.
+function inTransaction(sqlite, commit, work) {
   let db;
   try {
     db = sqlite.writeDb(); // throws if the process wasn't started --write
   } catch (e) {
-    return { status: 403, body: { error: e.message, code: "read_only" } };
+    return { failed: { status: 403, body: { error: e.message, code: "read_only" } } };
   }
 
   // Snapshot BEFORE committing, and FAIL CLOSED if it can't be taken: the
@@ -303,68 +330,155 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
     try {
       snapshot = sqlite.takeSnapshot();
     } catch (e) {
-      return {
+      return { failed: {
         status: 500,
         body: {
           error: `Could not take a pre-write snapshot, so nothing was run: ${e.message}`,
           code: "snapshot_failed",
         },
-      };
+      } };
     }
   }
-  const snapName = snapshot ? snapshot.split("/").pop() : null;
 
-  const returnsRows = sqlite.inspect(text).reader;   // RETURNING, or a pragma
-
-  // Always inside a transaction, ROLLED BACK unless commit:true - so a mistyped
-  // UPDATE reports what it would change and changes nothing.
+  let unchanged = true;
   try {
     db.exec("BEGIN IMMEDIATE");
     // `changes` is only what the statement itself touched; total_changes() also
     // counts rows changed by triggers and ON DELETE CASCADE. Someone deciding
     // whether to commit needs to hear about both.
     const count = () => db.query("SELECT total_changes() AS total, changes() AS own").get();
-    let changes = 0, sideChanges = 0, returned = null;
     try {
       const before = count().total;
-      if (returnsRows) returned = collectRows(db, text);
-      else {
-        // prepare(), not db.run(): it compiles one statement and no more, so
-        // nothing after it - a stray COMMIT, say - could run even if miscounted.
-        const stmt = db.prepare(text);
-        try { stmt.run(); } finally { stmt.finalize(); }
-      }
+      const result = work(db);
       const after = count();
       const total = after.total - before;
-      changes = total > 0 ? after.own : 0;   // DDL leaves changes() at its old value
-      sideChanges = total - changes;
+      // DDL leaves changes() at its old value.
+      const changes = result?.own ?? (total > 0 ? after.own : 0);
+      unchanged = !commit;
       db.exec(commit ? "COMMIT" : "ROLLBACK");
+      if (commit) sqlite.pruneSnapshots();
+      return { result, changes, sideChanges: total - changes, snapshot: snapshot?.split("/").pop() ?? null };
     } catch (inner) {
-      try { db.exec("ROLLBACK"); } catch { /* already unwound */ }
+      try { db.exec("ROLLBACK"); unchanged = true; } catch { /* already unwound */ }
       throw inner;
     }
+  } catch (e) {
+    if (snapshot && unchanged) sqlite.dropSnapshot(snapshot);
+    return { failed: { status: 400, body: { error: e.message } } };
+  }
+}
 
-    // Record it - dry runs included, flagged uncommitted. Never fail the request
-    // because auditing failed.
-    try { onExecute?.({ who, sql: text, rowsAffected: changes, committed: commit, snapshot: snapName }); }
+// Record a finished write, and describe it.
+function wrote({ changes, sideChanges, snapshot }, { sql, commit, who, onExecute, started, extra }) {
+  // Dry runs included, flagged uncommitted. Never fail the request because
+  // auditing failed.
+  try { onExecute?.({ who, sql, rowsAffected: changes, committed: commit, snapshot }); }
+  catch { /* audit is best-effort */ }
+
+  const side = sideChanges > 0 ? `, plus ${sideChanges} via triggers or cascades` : "";
+  return {
+    status: 200,
+    body: {
+      mode: "write",
+      committed: commit,
+      rowsAffected: changes,
+      sideChanges,
+      ...extra,
+      snapshot,
+      ms: Date.now() - started,
+      message: commit
+        ? `Committed. ${changes} row(s) changed${side}. Snapshot taken beforehand: ${snapshot}`
+        : `Rolled back — nothing saved. ${changes} row(s) would change${side}. Re-run with Commit to apply.`,
+    },
+  };
+}
+
+const READ_ONLY = { status: 403, body: { error: "Your access is read-only.", code: "read_only" } };
+
+// ---- POST /edit ----  cells edited in the results grid.
+// { table, key, edits: [{ key: [values], set: [[column, was, now], ...] }], commit? }
+//   key - the column(s) that identify a row: the primary key, or ["rowid"] for a
+//         table without one.
+// One UPDATE per row, all or nothing. Each must still find the values that were
+// on screen, so a change the app made in the meantime is never overwritten.
+export function handleEdit(sqlite, { table, key, edits, commit = false, canWrite = false, who = null, onExecute } = {}) {
+  if (!canWrite) return READ_ONLY;
+  const started = Date.now();
+  const bad = (error, status = 400) => ({ status, body: { error } });
+
+  const ro = sqlite.readonlyDb();
+  const found = ro.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = $t AND name NOT LIKE 'sqlite_%'").get({ $t: String(table) });
+  if (!found) return bad("There's no such table to edit.", 404);
+  const columns = new Map(ro.query("SELECT name, pk, hidden FROM pragma_table_xinfo($t)").all({ $t: table }).map((c) => [c.name, c]));
+  const primary = [...columns.values()].filter((c) => c.pk).map((c) => c.name).sort();
+  const wanted = primary.length ? primary : [...columns.keys()].some((c) => c.toLowerCase() === "rowid") ? null : ["rowid"];
+  if (!wanted || !Array.isArray(key) || JSON.stringify([...key].sort()) !== JSON.stringify(wanted)) {
+    return bad("Rows can only be edited by their primary key.");
+  }
+  if (!Array.isArray(edits) || !edits.length) return bad("Nothing to change.");
+
+  // Values are bound, not written into the SQL; the text is for people to read.
+  let updates;
+  try {
+    updates = edits.map((e) => {
+      if (!Array.isArray(e.key) || e.key.length !== key.length || !Array.isArray(e.set) || !e.set.length) throw new Error("Bad edit.");
+      for (const [c] of e.set) if (!columns.has(c) || columns.get(c).hidden) throw new Error(`${c} can't be edited.`);
+      const write = (lit) => `UPDATE ${quoteIdent(table)} SET ${e.set.map(([c, , now]) => `${quoteIdent(c)} = ${lit(now)}`).join(", ")} WHERE ` +
+        [...key.map((c, i) => `${quoteIdent(c)} IS ${lit(e.key[i])}`),
+          // Byte for byte, or a NOCASE column would miss a change of capitals.
+          ...e.set.map(([c, was]) => `${quoteIdent(c)}${typeof was === "string" ? " COLLATE BINARY" : ""} IS ${lit(was)}`)].join(" AND ");
+      return {
+        text: write(sqlLiteral), sql: write(() => "?"), name: key.map((c, i) => `${c} ${sqlLiteral(e.key[i])}`).join(", "),
+        values: [...e.set.map((s) => s[2]), ...e.key, ...e.set.map((s) => s[1])].map(decodeValue),
+      };
+    });
+  } catch (e) { return bad(e.message); }
+
+  const done = inTransaction(sqlite, commit, (db) => {
+    for (const u of updates) {
+      const stmt = db.prepare(u.sql);
+      try { stmt.run(...u.values); } finally { stmt.finalize(); }
+      const n = db.query("SELECT changes() AS n").get().n;
+      if (n === 1) continue;
+      throw new Error(n === 0
+        ? `Nothing was saved: the row with ${u.name} isn't as it was when you loaded it. It has been changed or deleted since, or a trigger refused the edit. Run the query again to see it as it is now.`
+        : `Nothing was saved: ${n} rows have ${u.name}, so it isn't clear which one you meant.`);
+    }
+    return { own: updates.length };
+  });
+  if (done.failed) return done.failed;
+  const statements = updates.map((u) => `${u.text};`);
+  return wrote(done, { sql: statements.join("\n"), commit, who, onExecute, started, extra: { statements } });
+}
+
+// ---- POST /explain ----  SQLite's plan for a statement, which isn't run.
+export function handleExplain(sqlite, sql) {
+  const text = stripLeading(sql).replace(/^explain\s+(query\s+plan\s+)?/i, "").trim();
+  if (!text) return { status: 400, body: { error: "no SQL supplied" } };
+  const multi = rejectMultiple(text);
+  if (multi) return { status: 400, body: { error: multi } };
+  try { return { status: 200, body: { steps: sqlite.plan(text) } }; }
+  catch (e) { return { status: 400, body: { error: e.message } }; }
+}
+
+// ---- snapshots -------------------------------------------------------------
+// `log` says what each was taken before (sidecar.snapshotLog).
+export function handleListSnapshots(sqlite, log) {
+  return { status: 200, body: { snapshots: sqlite.listSnapshots(log).map((s) => ({ ...s, before: log.get(s.file) ?? null })) } };
+}
+
+export function handleCompareSnapshot(sqlite, { file, log }) {
+  try { return { status: 200, body: sqlite.compareSnapshot(file, log) }; }
+  catch (e) { return { status: 400, body: { error: e.message } }; }
+}
+
+export async function handleRestore(sqlite, { file, log, canWrite = false, who = null, onExecute } = {}) {
+  if (!canWrite) return READ_ONLY;
+  try {
+    const undo = await sqlite.restoreSnapshot(file, log);
+    try { onExecute?.({ who, sql: `-- restored snapshot ${file}`, committed: true, snapshot: undo }); }
     catch { /* audit is best-effort */ }
-
-    const side = sideChanges > 0 ? `, plus ${sideChanges} via triggers or cascades` : "";
-    return {
-      status: 200,
-      body: {
-        mode: "write",
-        committed: commit,
-        rowsAffected: changes,
-        sideChanges,
-        ...(returned ?? {}),
-        snapshot: snapName,
-        ms: Date.now() - started,
-        message: commit
-          ? `Committed. ${changes} row(s) changed${side}. Snapshot taken beforehand: ${snapName}`
-          : `Rolled back — nothing saved. ${changes} row(s) would change${side}. Re-run with Commit to apply.`,
-      },
-    };
+    return { status: 200, body: { restored: file, snapshot: undo } };
   } catch (e) {
     return { status: 400, body: { error: e.message } };
   }

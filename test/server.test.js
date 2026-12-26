@@ -158,6 +158,36 @@ describe("running statements", () => {
     } finally { keeping.stop(true); }
   });
 
+  it("edits, explains, and restores over HTTP - but not when read-only or for another database", async () => {
+    const d = new Database(path);
+    d.exec("CREATE TABLE IF NOT EXISTS e (id INTEGER PRIMARY KEY, v TEXT); INSERT OR REPLACE INTO e VALUES (1, 'a')");
+    const v = () => d.query("SELECT v FROM e").get().v;
+    const edit = { table: "e", key: ["id"], edits: [{ key: [1], set: [["v", "a", "b"]] }], commit: true };
+    const ro = start({ write: false });
+    const roPost = (route, body) => fetch(`http://127.0.0.1:${ro.port}/api${route}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      expect((await roPost("/edit", edit)).status).toBe(403);
+      expect((await post("/edit", { ...edit, db: "/another.db" })).status).toBe(409);
+      expect(v()).toBe("a");
+      const done = await (await post("/edit", edit)).json();
+      expect([done.committed, v()]).toEqual([true, "b"]);
+
+      const file = done.snapshot;
+      expect((await (await fetch(`${at}/api/snapshots`)).json()).snapshots[0]).toMatchObject({ file, before: { sql: done.statements[0] } });
+      expect((await (await post("/snapshots/compare", { file })).json()).tables).toEqual([{ name: "e", now: 1, then: 1, removed: 1, returned: 1 }]);
+      expect((await roPost("/snapshots/restore", { file })).status).toBe(403);
+      expect((await post("/snapshots/restore", { file, db: "/another.db" })).status).toBe(409);
+      expect((await post("/snapshots/restore", { file: "../h.sqlite" })).status).toBe(400);
+      expect(v()).toBe("b");
+      expect((await post("/snapshots/restore", { file, db: path })).status).toBe(200);
+      expect(v()).toBe("a");
+      expect((await (await post("/run", { sql: "SELECT v FROM e" })).json()).rows).toEqual([["a"]]);   // the server sees it too
+
+      expect((await (await post("/explain", { sql: "SELECT * FROM e" })).json()).steps[0].detail).toBe("SCAN e");
+    } finally { ro.stop(true); d.exec("DROP TABLE e"); d.close(); }
+  });
+
   // Last: it leaves the server on the other database.
   it("won't commit against a database switched from another window", async () => {
     expect((await post("/connect", { name: "other.sqlite" })).status).toBe(200);

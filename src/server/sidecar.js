@@ -149,6 +149,13 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
       });
   }
 
+  // What each snapshot was taken before: file name -> { sql, rows }.
+  function snapshotLog() {
+    if (!db && !existsSync(path)) return new Map();
+    const rows = handle().query("SELECT snapshot, sql, rows_affected AS rows FROM audit WHERE snapshot IS NOT NULL").all();
+    return new Map(rows.map(({ snapshot, ...r }) => [snapshot, r]));
+  }
+
   // ---- snippets -------------------------------------------------------------
   function listSnippets() {
     return snippetDb().query(`SELECT ${SNIPPET_COLS} FROM ${snippetTable} ORDER BY name`).all();
@@ -232,7 +239,7 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
   return {
     path,
     snippetTable,
-    appendAudit,
+    appendAudit, snapshotLog,
     listSnippets, getSnippet, createSnippet, updateSnippet, deleteSnippet,
     getUiState, setUiState, clearUiState,
     listHistory, addHistory, clearHistory,

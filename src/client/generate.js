@@ -5,7 +5,7 @@
 // statement is a syntax error until it's filled in - it can't be run half-done.
 
 import { scopeAt } from "./scope.js";
-import { quoteIdent, suggestAlias } from "./names.js";
+import { quoteIdent, suggestAlias } from "../shared/names.js";
 import { findTable, joinConditions, neighbours } from "./relations.js";
 
 const tablesOf = (picked) => [...new Set(picked.map((p) => p.table))];

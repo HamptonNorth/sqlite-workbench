@@ -1,7 +1,7 @@
 // How tables relate, from the foreign keys in the catalog. Used to write JOINs,
 // both in autocomplete and when a query is generated from ticked columns.
 
-import { quoteIdent } from "./names.js";
+import { quoteIdent } from "../shared/names.js";
 
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
 

@@ -10,7 +10,7 @@
 
 import { tokenize, isWord, isPunct, unquoteIdent } from "../shared/sql.js";
 import { scopeAt, findSource } from "./scope.js";
-import { quoteIdent, suggestAlias } from "./names.js";
+import { quoteIdent, suggestAlias } from "../shared/names.js";
 import { findTable, joinConditions, neighbours } from "./relations.js";
 
 // ---- matching ----------------------------------------------------------------

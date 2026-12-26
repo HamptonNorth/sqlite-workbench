@@ -7,7 +7,7 @@
 import { splitStatements, isWord, isPunct, unquoteIdent } from "../shared/sql.js";
 import { unknownSources } from "./scope.js";
 import { findTable } from "./relations.js";
-import { quoteIdent } from "./names.js";
+import { quoteIdent } from "../shared/names.js";
 
 const BUILT_IN = /^(sqlite_|pragma_)|^(dbstat|json_each|json_tree|bytecode|tables_used)$/i;
 

@@ -1,10 +1,10 @@
 // Rows from the grid as text for the clipboard.
 
-import { displayValue, formatTable, isCutBlob } from "../shared/values.js";
+import { displayValue, formatTable, isCutBlob, sqlLiteral } from "../shared/values.js";
 import { splitStatements, isWord } from "../shared/sql.js";
 import { scopeAt } from "./scope.js";
 import { findTable } from "./relations.js";
-import { quoteIdent } from "./names.js";
+import { quoteIdent } from "../shared/names.js";
 
 // A join can return two columns called id; an object can't hold both.
 function uniqueNames(columns) {
@@ -45,17 +45,6 @@ function toMarkdown(columns, rows) {
     line(numeric.map((n) => (n ? "---:" : "---"))),
     ...rows.map((r) => line(r.map((v) => cell(v === null ? "NULL" : displayValue(v))))),
   ].join("\n");
-}
-
-const hex = (s) => Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, "0")).join("");
-
-export function sqlLiteral(v) {
-  if (v === null || v === undefined) return "NULL";
-  if (v.$blob !== undefined) return `x'${v.$blob}'`;
-  if (v.$num !== undefined) return v.$num === "Inf" ? "9e999" : v.$num === "-Inf" ? "-9e999" : v.$num;
-  if (typeof v === "number") return String(v);
-  // SQL text ends at a NUL character, so a string holding one goes in as bytes.
-  return v.includes("\0") ? `CAST(x'${hex(v)}' AS TEXT)` : `'${v.replaceAll("'", "''")}'`;
 }
 
 /** The one table these columns came from, or null if that isn't clear. */

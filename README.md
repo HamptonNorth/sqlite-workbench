@@ -43,7 +43,7 @@ Layered on top:
 | Read-only connection | SQLite refuses writes on it — the hard boundary for read users |
 | `--write` flag | No write connection is even opened without it |
 | Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" (and how many more via triggers and cascades) and changes nothing. Only the exact SQL you previewed can be committed |
-| Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run) |
+| Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run). The last 10 per database are kept, in `sql-snapshots/` beside it, and can be restored from the UI |
 | Audit trail | Every executed statement recorded (who / sql / rows / committed / snapshot) |
 | Row cap + `busy_timeout` | A runaway query can't flood the browser or wedge the host app |
 | One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`, or by **Cancel**. Writes are never stopped part-way |
@@ -126,6 +126,17 @@ Options:
   resize (double-click to fit), **Find in results** to search every column, and
   **Filters** for a box per column (`abc`, `=abc`, `!abc`, `>5`, `null`, `!null`).
   Double-click a cell, or press `Enter`, to see all of a long value.
+- **Editing cells** (with `--write`): double-click a cell, or just type over it. Edits
+  wait, highlighted, until you **Preview changes** and commit them, all or nothing.
+  Each row must still hold the values you were looking at, so a change your app made
+  meanwhile is never overwritten. `Delete` sets NULL, `Ctrl+Z` takes back the last
+  edit. It works on a query of one table that includes its primary key (or `rowid`).
+- **Snapshots** (with `--write`): see what each committed change was preceded by, compare
+  that snapshot with the database now, and restore it. The current state is
+  snapshotted first, so a restore can be undone too. It's safe while your app is
+  connected, but its changes since then are undone along with yours.
+- **Explain**: how SQLite would run a statement, in plain words, with the steps likely
+  to be slow highlighted.
 - **Copying**: select cells by dragging, `Shift`+click, the arrow keys, a row number
   or `Ctrl`+clicking a column name. `Ctrl+C` pastes into a spreadsheet; **Copy as**
   gives CSV, JSON, Markdown or `INSERT` statements for the selection, or for every
@@ -203,6 +214,7 @@ src/server/
 src/shared/
   values.js           # how values travel, display and export
   sql.js              # tokenizer + statement splitter
+  names.js            # quoting names, making up aliases
   history.js          # what one line of query history says
 src/client/
   workbench.js        # the Shadow-DOM <sqlite-workbench> web component
@@ -219,9 +231,11 @@ src/client/
   copy.js             # its rows as CSV, JSON, Markdown or INSERT
   clipboard.js        # copying, also where the clipboard API is missing
   history.js          # query history kept by the browser
-  names.js            # quoting names, making up aliases
+  edits.js            # which cells can be edited, and the edits waiting
+  plan.js             # query plans in plain words
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
+test/edit.test.js     # editing the right row, and restoring the right snapshot
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests
 docs/OPERATIONS.md    # the remote-support runbook
 ```

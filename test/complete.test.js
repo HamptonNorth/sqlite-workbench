@@ -110,6 +110,38 @@ describe("what fits the clause", () => {
   ]));
 });
 
+describe("clause keywords", () => {
+  // Each must be offered from its first letters, wherever it can follow.
+  const reachable = {
+    FROM: ["", "SELECT ", "SELECT\n", "SELECT DISTINCT ", "SELECT * ", "SELECT id ", "SELECT id, ", "SELECT p.* ",
+      "SELECT count(*) ", "SELECT id AS x ", "SELECT id x ", "DELETE ", "UPDATE orders SET qty = 1 ",
+      "SELECT 1 UNION SELECT ", "SELECT (SELECT ", "WITH a AS (SELECT 1) SELECT "],
+    WHERE: ["SELECT * FROM products ", "SELECT * FROM products p ", "SELECT * FROM products AS p ", "DELETE FROM orders ",
+      "SELECT * FROM products p JOIN orders o ON o.id = p.id ", "SELECT * FROM products JOIN orders USING (id) ",
+      "UPDATE orders SET qty = 1 "],
+    JOIN: ["SELECT * FROM products ", "SELECT * FROM products p ", "SELECT * FROM products p LEFT ", "SELECT * FROM products p JOIN orders o ON o.id = p.id "],
+    "ORDER BY": ["SELECT * FROM products ", "SELECT * FROM products WHERE id = 1 ", "SELECT * FROM products WHERE id IS NULL ", "SELECT * FROM products WHERE id IN (1) "],
+    "GROUP BY": ["SELECT id FROM products ", "SELECT id FROM products WHERE id = 1 "],
+    HAVING: ["SELECT id FROM products GROUP BY id "],
+    LIMIT: ["SELECT * FROM products ", "SELECT * FROM products ORDER BY id ", "SELECT * FROM products ORDER BY id DESC "],
+    VALUES: ["INSERT INTO orders ", "INSERT INTO orders (id) "],
+    SELECT: ["", "INSERT INTO orders (id) ", "SELECT * FROM (", "SELECT 1 UNION ", "WITH a AS ("],
+    SET: ["UPDATE orders "],
+    "REPLACE INTO": ["", "INSERT OR "],
+  };
+  for (const [word, places] of Object.entries(reachable)) {
+    it(word, () => {
+      for (const before of places) expect([before, offered(`${before}${word.slice(0, word.length > 3 ? 3 : 2)}|`)]).toEqual([before, expect.arrayContaining([word])]);
+    });
+  }
+
+  it("needs only one letter once a table has its alias", () => {
+    expect(offered("SELECT * FROM products p JOIN orders o O|")).toContain("ON");
+    expect(offered("INSERT IN|")).toEqual(["INTO"]);
+    expect(offered("UPDATE orders SE|")).toEqual(["SET"]);   // not SELECT
+  });
+});
+
 describe("staying out of the way", () => {
   it("is quiet in strings and comments, and once a word is complete", () => cases([
     ["SELECT 'p.|", null],

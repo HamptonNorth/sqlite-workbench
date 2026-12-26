@@ -69,14 +69,15 @@ export function match(typed, name) {
 // ---- keywords, by where they make sense ----------------------------------------
 const list = (s) => s.split(",").map((k) => k.trim());
 const KW = {
-  start: list("SELECT,INSERT INTO,UPDATE,DELETE FROM,WITH,CREATE TABLE,CREATE INDEX,CREATE UNIQUE INDEX,CREATE VIEW,CREATE TRIGGER,ALTER TABLE,DROP TABLE,DROP INDEX,DROP VIEW,DROP TRIGGER,EXPLAIN,EXPLAIN QUERY PLAN,PRAGMA,VALUES,REPLACE INTO,ANALYZE,REINDEX,VACUUM"),
+  start: list("SELECT,INSERT INTO,UPDATE,DELETE FROM,WITH,CREATE TABLE,CREATE INDEX,CREATE UNIQUE INDEX,CREATE VIEW,CREATE TRIGGER,ALTER TABLE,DROP TABLE,DROP INDEX,DROP VIEW,DROP TRIGGER,EXPLAIN,EXPLAIN QUERY PLAN,PRAGMA,VALUES,REPLACE INTO,ANALYZE,REINDEX,VACUUM,FROM"),   // FROM: some write that line first
   operand: list("NOT,NULL,CASE,EXISTS,CAST,DISTINCT,SELECT,CURRENT_TIMESTAMP,CURRENT_DATE"),
   operator: list("AND,OR,NOT,IN,LIKE,GLOB,BETWEEN,IS,IS NULL,IS NOT NULL,IS NOT,NOT IN,NOT LIKE,COLLATE,ESCAPE,WHEN,THEN,ELSE,END,OVER,FILTER"),
   afterSource: list("WHERE,JOIN,LEFT JOIN,INNER JOIN,CROSS JOIN,FULL JOIN,RIGHT JOIN,NATURAL JOIN,ON,USING,GROUP BY,ORDER BY,LIMIT,AS,UNION,UNION ALL,INTERSECT,EXCEPT,RETURNING,SET,INDEXED BY"),
   afterSelect: list("FROM,AS,WHERE,UNION,UNION ALL,INTERSECT,EXCEPT"),
   afterWhere: list("GROUP BY,ORDER BY,LIMIT,HAVING,RETURNING,JOIN,LEFT JOIN,WHERE,UNION,UNION ALL,INTERSECT,EXCEPT"),
+  afterSet: list("FROM,WHERE,RETURNING,ORDER BY,LIMIT"),
   afterOrder: list("ASC,DESC,NULLS FIRST,NULLS LAST,LIMIT,OFFSET,HAVING,ORDER BY,UNION,UNION ALL,INTERSECT,EXCEPT"),
-  afterInto: list("VALUES,SELECT,DEFAULT VALUES,WITH,SET,AS"),
+  afterInto: list("VALUES,SELECT,DEFAULT VALUES,WITH,AS"),
   afterValues: list("ON CONFLICT,RETURNING,DO UPDATE SET,DO NOTHING"),
   ddl: list("IF NOT EXISTS,IF EXISTS,AS,TABLE,INDEX,VIEW,TRIGGER,ON,BEFORE,AFTER,INSTEAD OF,INSERT,UPDATE,UPDATE OF,DELETE,FOR EACH ROW,WHEN,BEGIN,END,RENAME TO,RENAME COLUMN,ADD COLUMN,DROP COLUMN,TO,WITHOUT ROWID,STRICT,UNIQUE,TEMP,VIRTUAL TABLE,USING,WHERE"),
   column: list("INTEGER,TEXT,REAL,BLOB,NUMERIC,ANY,PRIMARY KEY,AUTOINCREMENT,NOT NULL,UNIQUE,DEFAULT,CHECK,REFERENCES,FOREIGN KEY,COLLATE,GENERATED ALWAYS AS,VIRTUAL,STORED,ON DELETE CASCADE,ON DELETE SET NULL,ON UPDATE CASCADE,CONSTRAINT,CURRENT_TIMESTAMP"),
@@ -168,6 +169,10 @@ function candidates(scope, catalog) {
     return { items: before.length === 1
       ? (catalog.pragmas ?? []).map((p) => ({ label: p, insert: p, kind: "pragma", detail: "pragma" })) : [] };
   }
+  if (isWord(prev, "DELETE")) return { items: keywordItems(["FROM"]) };
+  if (isWord(prev, "INSERT")) return { items: keywordItems(["INTO", "OR REPLACE INTO", "OR IGNORE INTO"]) };
+  if (isWord(prev, "OR") && isWord(before.at(-2), "INSERT")) return { items: keywordItems(["REPLACE INTO", "IGNORE INTO", "ABORT INTO", "FAIL INTO", "ROLLBACK INTO"]) };
+  if (isWord(prev, "REPLACE") || (isWord(before.at(-2), "OR") && isWord(before.at(-3), "INSERT"))) return { items: keywordItems(["INTO"]) };
   if (isWord(prev, "EXPLAIN", "PLAN") && before.length <= 3) return { items: kw("start") };
   if (verb === "DROP" || verb === "ALTER") {
     if (isWord(prev, "TABLE", "VIEW") || (isWord(prev, "EXISTS") && isWord(tokens[1], "TABLE", "VIEW"))) return { items: tables({ readable: isWord(tokens[1], "VIEW") }) };
@@ -218,9 +223,14 @@ function candidates(scope, catalog) {
   if (inFromList || (clause === "into" && !nested)) {
     if (isWord(prev, "AS")) return { items: aliasItems(scope, before.at(-2)), naming: true };
     if (isWord(prev, "OR")) return { items: keywordItems(["REPLACE", "IGNORE", "ABORT", "FAIL", "ROLLBACK"]) };
-    if (clause === "into") return { items: kw("afterInto"), naming: true };
+    if (clause === "into") {
+      const updating = before.some((t) => isWord(t, "UPDATE"));
+      return { items: updating ? keywordItems(["SET", "AS"]) : kw("afterInto"), naming: true };
+    }
     if (isWord(prev, "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL", "OUTER")) return { items: keywordItems(["JOIN", "OUTER JOIN"]) };
-    return { items: [...aliasItems(scope, prev), ...kw("afterSource")], naming: true };
+    // Once it has an alias, the next word can only be a keyword.
+    const alias = aliasItems(scope, prev);
+    return { items: [...alias, ...kw("afterSource")], naming: alias.length > 0 };
   }
 
   // ---- UPDATE t SET col = ... ----
@@ -242,10 +252,12 @@ function candidates(scope, catalog) {
     const outputs = ["order", "group", "having"].includes(clause)
       ? scope.outputs.filter((o) => o.alias).map((o) => ({ label: o.name, insert: quoteIdent(o.name), kind: "output", detail: "result column" }))
       : [];
-    return { items: expression(outputs) };
+    // The columns are often filled in last: `SELECT` / `FROM t`, then back up.
+    const from = clause === "select" && !nested && (isPunct(prev, ",") || isWord(prev, "SELECT", "DISTINCT", "ALL"));
+    return { items: [...expression(outputs), ...(from ? keywordItems(["FROM"]) : [])] };
   }
-  const next = nested ? [] : { select: "afterSelect", order: "afterOrder", group: "afterOrder", limit: "afterOrder", set: "afterWhere", returning: "afterSelect" }[clause] ?? "afterWhere";
-  return { items: kw(...[].concat(next), "operator"), naming: clause === "select" || clause === "returning" };
+  const next = nested ? [] : { select: "afterSelect", order: "afterOrder", group: "afterOrder", limit: "afterOrder", set: "afterSet", returning: "afterSelect" }[clause] ?? "afterWhere";
+  return { items: kw(...[].concat(next), "operator"), naming: (clause === "select" || clause === "returning") && !isPunct(prev, "*") };
 }
 
 // `*` after SELECT, a comma or a dot is "all columns"; elsewhere it multiplies.

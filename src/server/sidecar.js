@@ -3,7 +3,7 @@
 //
 // A generic tool shouldn't create tables in someone else's schema uninvited, so
 // the workbench's own bookkeeping - the audit trail, saved snippets and (opt-in)
-// open-tab state - lives here instead of in the target database.
+// open-tab state and query history - lives here instead of in the target database.
 // (--snippets-in-db is an explicit opt-in to store snippets in the target DB as
 // a `sql_snippets` table instead.)
 //
@@ -51,6 +51,9 @@ export function migrateLegacySidecar(targetDbPath) {
 
 const SNIPPET_COLS = "id, name, sql, owner, created, updated";
 
+// Queries kept per person with --history; the oldest go first.
+export const MAX_HISTORY = 1000;
+
 export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
   const path = sidecarPath(targetDbPath);
   const snippetTable = snippetsInDb ? "sql_snippets" : "snippets";
@@ -73,7 +76,7 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
   }
 
   // The sidecar handle: audit always, plus snippets unless they live in-DB, plus
-  // the ui_state key/value table backing opt-in tab persistence.
+  // the tables behind opt-in tab persistence and query history.
   function handle() {
     if (!db) {
       mkdirSync(dirname(path), { recursive: true });
@@ -97,6 +100,17 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
           key     TEXT PRIMARY KEY,
           value   TEXT NOT NULL,
           updated TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+        );
+
+        CREATE TABLE IF NOT EXISTS history (
+          id    INTEGER PRIMARY KEY,
+          at    TEXT NOT NULL,
+          who   TEXT,
+          sql   TEXT NOT NULL,
+          kind  TEXT NOT NULL,
+          ms    INTEGER,
+          rows  INTEGER,
+          error TEXT
         );
       `);
       if (!snippetsInDb) db.exec(snippetDdl("snippets"));
@@ -181,6 +195,34 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
     handle().query("DELETE FROM ui_state WHERE key = $key").run({ $key: key });
   }
 
+  // ---- query history --------------------------------------------------------
+  // Opt-in (--history). Unlike the audit trail this has reads and failures in it,
+  // and can be cleared. Newest first; reading it never creates the sidecar file.
+  function listHistory(who = null) {
+    if (!db && !existsSync(path)) return [];
+    return handle()
+      .query("SELECT at, sql, kind, ms, rows, error FROM history WHERE who IS $who ORDER BY id DESC")
+      .all({ $who: who });
+  }
+  function addHistory({ who = null, at, sql, kind, ms = null, rows = null, error = null }) {
+    const h = handle();
+    // Running the same thing again moves it up rather than listing it twice.
+    const last = h.query("SELECT id, sql, kind FROM history WHERE who IS $who ORDER BY id DESC LIMIT 1").get({ $who: who });
+    if (last?.sql === sql && last.kind === kind) h.query("DELETE FROM history WHERE id = $id").run({ $id: last.id });
+    h.query(`
+      INSERT INTO history (at, who, sql, kind, ms, rows, error)
+      VALUES ($at, $who, $sql, $kind, $ms, $rows, $error)
+    `).run({ $at: at, $who: who, $sql: sql, $kind: kind, $ms: ms, $rows: rows, $error: error });
+    h.query(`
+      DELETE FROM history WHERE who IS $who AND id <=
+        (SELECT id FROM history WHERE who IS $who ORDER BY id DESC LIMIT 1 OFFSET $keep)
+    `).run({ $who: who, $keep: MAX_HISTORY });
+  }
+  function clearHistory(who = null) {
+    if (!db && !existsSync(path)) return;
+    handle().query("DELETE FROM history WHERE who IS $who").run({ $who: who });
+  }
+
   function close() {
     try { db?.close(); } catch { /* ignore */ }
     try { tdb?.close(); } catch { /* ignore */ }
@@ -193,6 +235,7 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
     appendAudit,
     listSnippets, getSnippet, createSnippet, updateSnippet, deleteSnippet,
     getUiState, setUiState, clearUiState,
+    listHistory, addHistory, clearHistory,
     close, handle,
   };
 }

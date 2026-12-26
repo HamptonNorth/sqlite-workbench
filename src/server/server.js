@@ -16,6 +16,7 @@ import { projectScript } from "./opsplan.js";
 import { VERSION } from "./version.js";
 import { refuse } from "./guard.js";
 import { runJob } from "./exec.js";
+import { historyEntry } from "../shared/history.js";
 
 // Connectable databases in the data dir: .db / .sqlite files, minus the
 // workbench's own sidecars. Presentational - path guards on /connect are the
@@ -150,11 +151,12 @@ async function readJson(req) {
  *   isAdmin(req) } - Slice 6 injects real auth here. Defaults: read allowed
  *   (localhost dev), write follows --write, identity null, not admin.
  * @param {number} [opts.queryTimeoutMs] stop a read after this long; 0 = never
+ * @param {boolean} [opts.history] record every query run, in the sidecar
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  queryTimeoutMs = 30_000, allowHosts = [] } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [] } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
@@ -174,6 +176,19 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
     db !== undefined && db !== c.dbPath
       ? json({ error: `Not run: the workbench is now connected to ${basename(c.dbPath)}, switched from another window. Reload the page.`, code: "db_changed" }, 409)
       : null;
+
+  // Statements in progress, by the id the page gave them, so it can cancel one.
+  const running = new Map();
+  async function runCancellable(req, id, job, canKill) {
+    const cancel = new AbortController();
+    const entry = { canKill, cancel, who: whoOf(req) };
+    if (id) running.set(id, entry);
+    try {
+      return await runJob(job, { canKill, timeoutMs: queryTimeoutMs, signal: AbortSignal.any([req.signal, cancel.signal]) });
+    } finally {
+      if (running.get(id) === entry) running.delete(id);
+    }
+  }
 
   const currentDb = () => ({ name: basename(conn.dbPath), path: conn.dbPath });
 
@@ -200,7 +215,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         // enable/disable the write path. It's a capability flag, not data.
         if (route === "/capabilities") {
           const w = canWrite(req);
-          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs });
+          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs, history });
         }
 
         if (!canRead(req)) return json({ error: "forbidden" }, 403);
@@ -283,13 +298,39 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           let canKill = true;
           try { canKill = isRead(c.sqlite, body.sql); } catch { /* the job reports the error */ }
           srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
-          return send(await runJob(
-            {
-              op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true,
-              write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
-            },
-            { canKill, timeoutMs: queryTimeoutMs, signal: req.signal },
-          ));
+          const started = Date.now();
+          const result = await runCancellable(req, body.id, {
+            op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true,
+            write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
+          }, canKill);
+          if (history && String(body.sql ?? "").trim()) {
+            try {
+              c.sidecar.addHistory({ who: whoOf(req), ...historyEntry(body.sql, result.body, started) });
+              if (c !== conn) c.sidecar.close();   // switched away meanwhile; that reopened it
+            } catch (e) { console.error(`could not record history: ${e.message}`); }
+          }
+          return send(result);
+        }
+
+        // Stop a read. A write always runs to its end, so that what happened to
+        // the data is never in doubt.
+        if (method === "POST" && route === "/cancel") {
+          const { id } = await readJson(req);
+          const job = running.get(id);
+          if (!job || job.who !== whoOf(req)) return json({ cancelled: false, reason: "It had already finished." });
+          if (!job.canKill) {
+            return json({ cancelled: false, reason: "This statement changes data, so it's left to finish rather than being stopped part-way." });
+          }
+          job.cancel.abort();
+          return json({ cancelled: true });
+        }
+
+        // ---- query history (opt-in: --history) ----
+        // Without the flag the browser keeps its own, for as long as its tab is open.
+        if (route === "/history") {
+          if (!history) return json({ error: "history isn't being saved (use --history)" }, 404);
+          if (method === "GET") return json({ entries: conn.sidecar.listHistory(whoOf(req)) });
+          if (method === "DELETE") { conn.sidecar.clearHistory(whoOf(req)); return json({ ok: true }); }
         }
 
         if (method === "POST" && route === "/export") {
@@ -297,10 +338,8 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           const wrong = wrongDb(conn, body.db);
           if (wrong) return wrong;
           srv.timeout(req, 0);
-          return send(await runJob(
-            { op: "export", dbPath: conn.dbPath, sql: body.sql, format: body.format },
-            { canKill: true, timeoutMs: queryTimeoutMs, signal: req.signal },
-          ));
+          return send(await runCancellable(req, body.id,
+            { op: "export", dbPath: conn.dbPath, sql: body.sql, format: body.format }, true));
         }
 
         // ---- snippets (sidecar store) ----

@@ -11,8 +11,10 @@
 import { encodeValue, isCutBlob, formatRow } from "../shared/values.js";
 import { splitStatements } from "../shared/sql.js";
 
-// Hard cap so a runaway query can't flood the browser.
-export const MAX_ROWS = 1000;
+// Hard caps so a runaway query can't flood the browser: rows, and (roughly) the
+// characters in them, for tables that keep documents in a column.
+export const MAX_ROWS = 10_000;
+export const MAX_CHARS = 32_000_000;
 
 // ---- statement classification (UX only - see the safety note above) --------
 
@@ -200,19 +202,20 @@ function openRows(db, sql) {
   return { stmt, columns, rows, toArray: unique ? (r) => columns.map((c) => r[c]) : (r) => r };
 }
 
-// Keep the first MAX_ROWS rows, count the rest.
+// Keep the first rows, up to the caps above, and count the rest.
 function collectRows(db, sql) {
   const { stmt, columns, rows, toArray } = openRows(db, sql);
   try {
     const kept = [];
-    let rowCount = 0, blobsCut = false;
+    let rowCount = 0, chars = 0, blobsCut = false;
     for (const r of rows) {
-      if (rowCount++ >= MAX_ROWS) continue;
+      if (rowCount++ >= MAX_ROWS || chars >= MAX_CHARS) continue;
       const row = toArray(r).map((v) => encodeValue(v));
+      for (const v of row) if (typeof v === "string") chars += v.length;
       blobsCut ||= row.some(isCutBlob);
       kept.push(row);
     }
-    return { columns, rows: kept, rowCount, capped: rowCount > MAX_ROWS, maxRows: MAX_ROWS, blobsCut };
+    return { columns, rows: kept, rowCount, capped: rowCount > kept.length, maxRows: kept.length, blobsCut };
   } finally {
     stmt.finalize();
   }

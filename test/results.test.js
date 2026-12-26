@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
-import { handleRun, handleExport, handleCatalog, handleSchema, MAX_ROWS } from "../src/server/core.js";
+import { handleRun, handleExport, handleCatalog, handleSchema, MAX_ROWS, MAX_CHARS } from "../src/server/core.js";
 import { BLOB_PREVIEW, displayValue, formatTable } from "../src/shared/values.js";
 
 let dir, db;
@@ -85,6 +85,15 @@ describe("values", () => {
     for (const sql of ["SELECT n AS x, n AS y FROM odd", "SELECT n AS x, n AS x FROM odd"]) {
       expect(run(sql).rows[0].map(displayValue)).toEqual(["9007199254740993", "9007199254740993"]);
     }
+  });
+});
+
+describe("the grid's cap", () => {
+  it("also stops at a sensible amount of text, still counting every row", () => {
+    const n = MAX_CHARS / 1_000_000 + 8;
+    const r = run(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ${n}) SELECT printf('%.*c', 1000000, 'x') FROM c`);
+    expect(r).toMatchObject({ capped: true, rowCount: n, maxRows: n - 8 });
+    expect(r.rows.length).toBe(n - 8);
   });
 });
 

@@ -20,7 +20,7 @@ beforeAll(() => {
   for (const key of ["window", "document", "Document", "HTMLElement", "customElements",
                      "CSSStyleSheet", "sessionStorage", "Element", "ShadowRoot",
                      "Node", "NodeFilter", "MutationObserver", "getComputedStyle", "requestAnimationFrame",
-                     "cancelAnimationFrame", "Event", "KeyboardEvent", "Text", "Range", "navigator", "fetch", "Blob", "URL"]) {
+                     "cancelAnimationFrame", "Event", "CustomEvent", "KeyboardEvent", "Text", "Range", "navigator", "fetch", "Blob", "URL"]) {
     restore.push([key, globalThis[key]]);
     globalThis[key] = window[key];
   }
@@ -52,12 +52,14 @@ afterEach(() => {
   document.querySelectorAll("sqlite-workbench").forEach((el) => el.remove());
 });
 
-async function mount() {
+async function mount(replies = {}) {
   const sent = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = String(url).replace("/api", "");
     const body = init.body ? JSON.parse(init.body) : undefined;
     if (path === "/run") sent.push(body);
+    const custom = replies[path];
+    if (custom) return custom(body, init);
     const reply = {
       "/capabilities": { canWrite: true, database: { path: "/x/app.db" } },
       "/run": { mode: "write", committed: !!body?.commit, rowsAffected: 1, message: "preview" },
@@ -110,7 +112,7 @@ test("only the SQL that was previewed can be committed", async () => {
   await type("DELETE FROM t WHERE id = 1");       // back to what was previewed
   $(".btn.commit").click();
   await settle();
-  expect(sent[1]).toEqual({ sql: "DELETE FROM t WHERE id = 1", commit: true, db: "/x/app.db" });
+  expect(sent[1]).toEqual({ sql: "DELETE FROM t WHERE id = 1", commit: true, db: "/x/app.db", id: expect.any(String) });
   expect($(".btn.commit")).toBeNull();
 });
 
@@ -154,4 +156,100 @@ test("Format rewrites the SQL as one undoable edit", async () => {
   expect(el._tab.sql).toBe(editor.sql);
   await press("z", { ctrlKey: true });
   expect(editor.sql).toBe("select a,b from t");
+});
+
+// ---- the results grid, history and Cancel -----------------------------------
+const answer = (body, ok = true) => ({ ok, status: ok ? 200 : 400, json: async () => body });
+const read = (columns, rows, more) => answer({ mode: "read", columns, rows, rowCount: rows.length, ms: 1, capped: false, blobsCut: false, ...more });
+
+test("the grid puts only the rows in view in the page, sorts and filters all of them", async () => {
+  const rows = Array.from({ length: 5000 }, (_, i) => [i, `name ${i}`]);
+  const { el, settle, $, type, ctrlEnter } = await mount({ "/run": () => read(["id", "name"], rows) });
+  await type("SELECT * FROM t");
+  await ctrlEnter();
+  const grid = () => $("wb-grid");
+  const all = (sel) => [...grid().shadowRoot.querySelectorAll(sel)];
+  const first = () => all("tbody tr[data-r='0'] td").map((td) => td.textContent);
+  expect(all("tbody tr").length).toBeLessThan(100);
+  expect(first()).toEqual(["1", "0", "name 0"]);
+
+  all("th .name")[0].click(); await settle();
+  all("th .name")[0].click(); await settle();
+  expect(first()).toEqual(["1", "4999", "name 4999"]);
+
+  const search = all(".search")[0];
+  search.value = "name 123";
+  search.dispatchEvent(new window.Event("input"));
+  await settle();
+  expect(first()).toEqual(["1", "1239", "name 1239"]);
+  expect(all(".meta")[0].textContent).toContain("11 of 5,000 rows");
+
+  await ctrlEnter();                              // same columns: the view is kept
+  expect(first()).toEqual(["1", "1239", "name 1239"]);
+  expect(el._gridViews.size).toBe(1);
+});
+
+test("arrow keys select cells, and Enter shows a whole value", async () => {
+  const long = "x".repeat(2000);
+  const { settle, $, type, ctrlEnter } = await mount({ "/run": () => read(["id", "note"], [[1, "a"], [2, long]]) });
+  await type("SELECT * FROM t");
+  await ctrlEnter();
+  const scroll = $("wb-grid").shadowRoot.querySelector(".scroll");
+  const key = async (k, init) => {
+    scroll.dispatchEvent(new window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...init }));
+    await settle();
+  };
+  await key("ArrowDown");                         // the first press lands on the first cell
+  await key("ArrowRight");
+  await key("ArrowDown", { shiftKey: true });
+  expect($("wb-grid").shadowRoot.querySelectorAll("td.sel:not(.n)").length).toBe(2);
+  await key("Enter");
+  expect($(".cellfull").textContent).toBe(long);
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  expect($(".cellfull")).toBeNull();
+});
+
+test("Cancel appears for a slow query, and isn't reported as an error", async () => {
+  let finish;
+  const cancelled = [];
+  const { el, settle, type, ctrlEnter, button } = await mount({
+    "/run": () => new Promise((r) => { finish = r; }),
+    "/cancel": ({ id }) => {
+      cancelled.push(id);
+      finish(answer({ error: "Cancelled.", code: "cancelled" }, false));
+      return answer({ cancelled: true });
+    },
+  });
+  await type("SELECT 1");
+  await ctrlEnter();
+  expect(button("Cancel")).toBeUndefined();       // most queries are done by now
+  const id = el._job.id;
+  await Bun.sleep(320);
+  await settle();
+  button("Cancel").click();
+  await settle();
+  expect(cancelled).toEqual([id]);
+  expect([el._error, el._notice, el._busy]).toEqual(["", "Cancelled.", false]);
+  expect(button("Cancel")).toBeUndefined();
+});
+
+test("history is kept in the tab, searchable, and reopens without running", async () => {
+  let runs = 0;
+  const { el, settle, $, type, ctrlEnter, button, editor } = await mount({
+    "/run": ({ sql }) => { runs++; return sql.includes("nope") ? answer({ error: "no such table: nope" }, false) : read(["a"], [[1]]); },
+  });
+  for (const sql of ["SELECT 1", "SELECT * FROM nope", "SELECT 2", "SELECT 2"]) { await type(sql); await ctrlEnter(); }
+  button("History").click();
+  await settle();
+  const listed = () => [...el.shadowRoot.querySelectorAll(".history code")].map((c) => c.textContent);
+  expect(listed()).toEqual(["SELECT 2", "SELECT * FROM nope", "SELECT 1"]);
+  $(".histsearch").value = "table nope";          // words from the error count too
+  $(".histsearch").dispatchEvent(new window.Event("input"));
+  await settle();
+  expect(listed()).toEqual(["SELECT * FROM nope"]);
+  $(".history button").click();
+  await settle();
+  expect(editor.sql).toBe("SELECT * FROM nope");
+  expect([el._tabs.length, runs, $(".history")]).toEqual([2, 4, null]);
 });

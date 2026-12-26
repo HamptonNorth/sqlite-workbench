@@ -1,11 +1,11 @@
 // Sidecar location, legacy migration, and the opt-in tab-state store.
 
 import { test, expect } from "bun:test";
-import { mkdtempSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtempSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { Database } from "bun:sqlite";
-import { openSidecar, sidecarPath, legacySidecarPath, migrateLegacySidecar } from "../src/server/sidecar.js";
+import { MAX_HISTORY, openSidecar, sidecarPath, legacySidecarPath, migrateLegacySidecar } from "../src/server/sidecar.js";
 
 const newDb = () => {
   const dir = mkdtempSync(join(tmpdir(), "wb-"));
@@ -85,4 +85,29 @@ test("reading tab state does not create a sidecar file", () => {
   expect(store.getUiState("tabs")).toBe(null);
   expect(existsSync(sidecarPath(db))).toBe(false);
   store.close();
+});
+
+test("history is per person, newest first, without repeats, and pruned", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sqlite-wb-hist-"));
+  const target = join(dir, "app.db");
+  writeFileSync(target, "");
+  const s = openSidecar(target);
+  try {
+    expect(s.listHistory()).toEqual([]);
+    s.clearHistory();
+    expect(existsSync(s.path)).toBe(false);            // looking writes nothing
+
+    const add = (sql, over = {}) => s.addHistory({ at: "2026-01-01T00:00:00.000Z", sql, kind: "read", ...over });
+    add("a"); add("b", { rows: 1 }); add("b", { rows: 2 });
+    add("b", { kind: "preview" }); add("a"); add("x", { who: "ann" });
+    expect(s.listHistory().map((e) => [e.sql, e.kind, e.rows])).toEqual(
+      [["a", "read", null], ["b", "preview", null], ["b", "read", 2], ["a", "read", null]]);
+    expect(s.listHistory("ann").length).toBe(1);
+
+    s.handle().transaction(() => { for (let i = 0; i < MAX_HISTORY + 5; i++) add(`q${i}`); })();
+    expect(s.listHistory().length).toBe(MAX_HISTORY);
+    expect(s.listHistory()[0].sql).toBe(`q${MAX_HISTORY + 4}`);
+    s.clearHistory();
+    expect([s.listHistory().length, s.listHistory("ann").length]).toEqual([0, 1]);
+  } finally { s.close(); rmSync(dir, { recursive: true, force: true }); }
 });

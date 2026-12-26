@@ -46,10 +46,10 @@ Layered on top:
 | Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run) |
 | Audit trail | Every executed statement recorded (who / sql / rows / committed / snapshot) |
 | Row cap + `busy_timeout` | A runaway query can't flood the browser or wedge the host app |
-| One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`. Writes are never stopped part-way |
+| One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`, or by **Cancel**. Writes are never stopped part-way |
 | Same-site requests only | Other websites open in your browser can't call the API: foreign `Origin` and unexpected `Host` headers are refused |
 
-Snippets and the audit trail live in a **sidecar file** (`.workbench/<db>.sqlite`)
+Snippets, the audit trail and (with `--history`) query history live in a **sidecar file** (`.workbench/<db>.sqlite`)
 beside your database — the tool never creates tables in the target schema
 uninvited.
 
@@ -88,6 +88,8 @@ Options:
   --set-wal            switch the DB to WAL journal mode (persistent; explicit opt-in)
   --snippets-in-db     store snippets in the target DB instead of the sidecar
   --persist-tabs       keep open tabs and their SQL across browser restarts
+  --history            keep a searchable history of every query run, in the sidecar
+                       (default: it lasts until the browser tab closes)
   --query-timeout <s>  stop a read query after this long (default: 30; 0 = never)
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
                        behind a reverse proxy (repeatable; localhost and IP
@@ -120,9 +122,21 @@ Options:
   `Enter` inserts them in that order. `Tab` straight after `*` or `p.*` writes out
   its columns. Or expand a table in the sidebar and tick columns there, to insert
   them or to generate a `SELECT` (related tables joined), `INSERT` or `UPDATE`.
-- Results grid: both-axis scroll, single-line rows, long cells truncated with a
-  click-for-full-value modal, zebra striping. CSV / text export covers the whole
-  result, past the grid's 1,000-row cap.
+- **Results grid**, up to 10,000 rows: click a column name to sort, drag its edge to
+  resize (double-click to fit), **Find in results** to search every column, and
+  **Filters** for a box per column (`abc`, `=abc`, `!abc`, `>5`, `null`, `!null`).
+  Double-click a cell, or press `Enter`, to see all of a long value.
+- **Copying**: select cells by dragging, `Shift`+click, the arrow keys, a row number
+  or `Ctrl`+clicking a column name. `Ctrl+C` pastes into a spreadsheet; **Copy as**
+  gives CSV, JSON, Markdown or `INSERT` statements for the selection, or for every
+  row shown.
+- **Export CSV / text** covers the whole result, past the grid's cap and regardless
+  of its filters.
+- **Cancel** stops a query that's taking too long. Statements that change data are
+  left to finish, so the outcome is never in doubt.
+- **History**: search every statement you've run and reopen one in a new tab. It
+  lasts until the browser tab closes; `--history` keeps the last 1,000 in the
+  sidecar instead. SQL can contain personal data, which is why that's opt-in.
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
   statements.
@@ -183,12 +197,13 @@ src/server/
   server.js           # Bun.serve wrapper; switchable connection; serves the UI
   exec.js             # runs each statement in its own process (exec-child.js)
   guard.js            # refuses requests from other websites
-  sidecar.js          # .workbench/<db>.sqlite: audit trail + snippets
+  sidecar.js          # .workbench/<db>.sqlite: audit trail, snippets, history
   registry.js         # project registry loader
   opsplan.js          # generates the runnable ops scripts
 src/shared/
   values.js           # how values travel, display and export
   sql.js              # tokenizer + statement splitter
+  history.js          # what one line of query history says
 src/client/
   workbench.js        # the Shadow-DOM <sqlite-workbench> web component
   editor.js           # the CodeMirror SQL editor
@@ -199,6 +214,11 @@ src/client/
   relations.js        # joins, from the catalog's foreign keys
   expand.js           # `*` written out as its columns
   generate.js         # SQL from columns ticked in the sidebar
+  grid.js             # the results table
+  rows.js             # sorting and filtering its rows
+  copy.js             # its rows as CSV, JSON, Markdown or INSERT
+  clipboard.js        # copying, also where the clipboard API is missing
+  history.js          # query history kept by the browser
   names.js            # quoting names, making up aliases
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects

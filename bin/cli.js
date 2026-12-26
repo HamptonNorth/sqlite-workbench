@@ -27,6 +27,8 @@ Options:
   --persist-tabs       keep open tabs and their SQL across browser restarts, in
                        the sidecar (default: tabs live in sessionStorage and are
                        discarded when the browser tab closes)
+  --history            keep a searchable history of every query run, in the sidecar
+                       (default: it lasts until the browser tab closes)
   --query-timeout <s>  stop a read query after this many seconds (default: 30;
                        0 = no limit). Writes are never stopped part-way
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
@@ -59,6 +61,7 @@ try {
       "set-wal": { type: "boolean", default: false },
       "snippets-in-db": { type: "boolean", default: false },
       "persist-tabs": { type: "boolean", default: false },
+      history: { type: "boolean", default: false },
       "query-timeout": { type: "string" },
       "allow-host": { type: "string", multiple: true, default: [] },
       version: { type: "boolean", short: "v", default: false },
@@ -139,7 +142,7 @@ try {
 const sqlite = connection.sqlite; // for the banner below
 
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"], queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"] });
+  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"] });
 
 // ---- friendly startup banner ----
 let tableCount = null;

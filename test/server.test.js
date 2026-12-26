@@ -113,6 +113,51 @@ describe("running statements", () => {
     } finally { ro.stop(true); }
   });
 
+  it("cancels a read, by its id", async () => {
+    const patient = start({ queryTimeoutMs: 0 });
+    const call = (route, body) => fetch(`http://127.0.0.1:${patient.port}/api${route}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      for (const [route, body] of [["/run", { sql: SLOW }], ["/export", { sql: SLOW, format: "csv" }]]) {
+        const slow = call(route, { ...body, id: "mine" });
+        await Bun.sleep(150);
+        expect((await (await call("/cancel", { id: "other" })).json()).cancelled).toBe(false);
+        expect(await (await call("/cancel", { id: "mine" })).json()).toEqual({ cancelled: true });
+        expect(await (await slow).json()).toEqual({ error: "Cancelled.", code: "cancelled" });
+        expect((await (await call("/cancel", { id: "mine" })).json()).cancelled).toBe(false);   // it's gone
+      }
+    } finally { patient.stop(true); }
+  });
+
+  it("leaves a write to finish, and says why", async () => {
+    const sql = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 100 UNION ALL SELECT x + 1 FROM c WHERE x < 1500000) SELECT x FROM c";
+    const slow = post("/run", { sql, id: "w" });
+    await Bun.sleep(100);
+    const answer = await (await post("/cancel", { id: "w" })).json();
+    expect(answer.cancelled).toBe(false);
+    expect(answer.reason).toContain("changes data");
+    expect(await (await slow).json()).toMatchObject({ mode: "write", committed: false, rowsAffected: 1499901 });
+  });
+
+  it("keeps history only when asked, including reads and failures", async () => {
+    expect((await fetch(`${at}/api/history`)).status).toBe(404);
+    const keeping = start({ history: true });
+    const url = `http://127.0.0.1:${keeping.port}/api`;
+    const run = (sql) => fetch(`${url}/run`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql }) });
+    try {
+      expect((await (await fetch(`${url}/capabilities`)).json()).history).toBe(true);
+      for (const sql of ["SELECT id FROM t WHERE id < 3", "SELECT nope FROM t", "DELETE FROM t WHERE id = 1", "  "]) await run(sql);
+      const { entries } = await (await fetch(`${url}/history`)).json();
+      expect(entries.map((e) => [e.sql, e.kind, e.rows])).toEqual([
+        ["DELETE FROM t WHERE id = 1", "preview", 1], ["SELECT nope FROM t", "error", null], ["SELECT id FROM t WHERE id < 3", "read", 2]]);
+      expect(entries[1].error).toContain("nope");
+      expect((await fetch(`${url}/history`, { method: "DELETE", headers: { origin: "https://evil.example" } })).status).toBe(403);
+      expect((await fetch(`${url}/history`, { method: "DELETE" })).status).toBe(200);
+      expect((await (await fetch(`${url}/history`)).json()).entries).toEqual([]);
+    } finally { keeping.stop(true); }
+  });
+
   // Last: it leaves the server on the other database.
   it("won't commit against a database switched from another window", async () => {
     expect((await post("/connect", { name: "other.sqlite" })).status).toBe(200);

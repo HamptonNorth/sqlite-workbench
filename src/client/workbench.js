@@ -17,26 +17,25 @@
 //     default outcome of a mistake is "nothing happened, here's what it would
 //     have changed".
 
-import { LitElement, html, css, unsafeCSS } from "lit";
+import { LitElement, html, css } from "lit";
 import { guard } from "lit/directives/guard.js";
 import { createEditor } from "./editor.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
-import { displayValue, formatTable } from "../shared/values.js";
-
-// Result cells are shown in full up to this length; only longer values are cut
-// with an ellipsis, click for the rest. Most values (names, codes, prices, dates)
-// fit comfortably, so the grid stays one line per row without hiding much. The
-// Wrap toggle above the grid drops the limit entirely and lets long values
-// (descriptions, addresses, JSON) run over several lines instead.
-const MAX_CELL = 100;
-
-// Width a wrapped column is held to, so one long value can't push every other
-// column off the screen.
-const WRAP_COL_WIDTH = "42ch";
+import { formatTable } from "../shared/values.js";
+import { historyEntry } from "../shared/history.js";
+import { loadHistory, addHistory, clearHistory, searchHistory } from "./history.js";
+import { copyText } from "./clipboard.js";
+import { newView } from "./grid.js";   // also registers <wb-grid>
 
 // LIMIT put into the SELECT when you browse a table from the ↳ link. Well under
-// the server's 1000-row cap, so a browse shows a complete result.
+// the server's row cap, so a browse shows a complete result.
 const BROWSE_LIMIT = 500;
+
+// Cancel appears once a statement has run this long; most are done sooner.
+const CANCEL_AFTER_MS = 300;
+
+// Matches listed at once in the history window.
+const HISTORY_SHOWN = 200;
 
 // Shell-quote an argument so a copied command works even when a project name has
 // spaces or parens (e.g. "prod db (eu-west)"). Mirrors scripts/remote.js.
@@ -88,7 +87,7 @@ const schemaTab = (schema)   => ({ id: ++tabSeq, name: schema.name, kind: "schem
 // Open tabs survive navigation and refresh. sessionStorage NOT localStorage: a
 // query can hold personal data, and sessionStorage is wiped when the tab closes,
 // so working SQL doesn't outlive the session on a shared machine. Results are
-// deliberately not persisted (re-runnable, can be 1000 rows).
+// deliberately not persisted (re-runnable, can be thousands of rows).
 //
 // The server can opt out of that default with --persist-tabs, which mirrors the
 // same state into the database's sidecar so it survives a browser restart. Note
@@ -133,6 +132,8 @@ class SqlWorkbench extends LitElement {
     _openTables:{ state: true },  // Set of tables whose columns are listed in the sidebar
     _picked:   { state: true },   // [{ table, column }] ticked there, in order
     _version:  { state: true },   // server version string, for the header
+    _job:      { state: true },   // { id, slow, cancelling } the run or export under way | null
+    _history:  { state: true },   // { entries, search } while its window is open | null
   };
 
   constructor() {
@@ -175,6 +176,10 @@ class SqlWorkbench extends LitElement {
     this._openTables = new Set();
     this._picked = [];
     this._editor = null;        // created on first render, once there's a shadow root
+    this._job = null;
+    this._history = null;
+    this._serverHistory = false;  // set from /capabilities: --history
+    this._gridViews = new Map(); // tab id -> how its grid is sorted, filtered and sized
     this._dbPath = undefined;   // the database this page is showing
   }
 
@@ -188,6 +193,11 @@ class SqlWorkbench extends LitElement {
     this._measure();
     this._onResize = () => this._measure();
     window.addEventListener("resize", this._onResize);
+    this._onEscape = (e) => {
+      if (e.key !== "Escape" || !(this._cellView || this._history)) return;
+      if (this._cellView) this._cellView = null; else this._history = null;
+    };
+    window.addEventListener("keydown", this._onEscape);
     // Closing the browser tab doesn't reliably run disconnectedCallback, and a
     // debounced save in flight would be lost. pagehide is the one that fires.
     this._onHide = () => this._flushTabState();
@@ -198,6 +208,7 @@ class SqlWorkbench extends LitElement {
     super.disconnectedCallback();
     if (this._onResize) window.removeEventListener("resize", this._onResize);
     if (this._onHide) window.removeEventListener("pagehide", this._onHide);
+    if (this._onEscape) window.removeEventListener("keydown", this._onEscape);
     this._persist();
     this._flushTabState();
   }
@@ -284,7 +295,7 @@ class SqlWorkbench extends LitElement {
     if (body !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(body); }
     const res = await fetch(this.base + path, init);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { code: data.code });
     return data;
   }
   _get(p) { return this._api("GET", p); }
@@ -300,6 +311,7 @@ class SqlWorkbench extends LitElement {
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
       this._persistTabs = !!caps.persistTabs;
+      this._serverHistory = !!caps.history;
     } catch { this._canWrite = false; }
     await this._restoreTabs();
   }
@@ -468,6 +480,7 @@ class SqlWorkbench extends LitElement {
     if (this._tabs.length === 1) return;
     const i = this._tabs.findIndex((t) => t.id === id);
     this._tabs = this._tabs.filter((t) => t.id !== id);
+    this._gridViews.delete(id);
     if (this._active === id) this._active = this._tabs[Math.max(0, i - 1)].id;
   }
 
@@ -503,6 +516,36 @@ class SqlWorkbench extends LitElement {
   }
 
   // ---- run ------------------------------------------------------------------
+  // Send a statement in a way that Cancel can reach. A commit can't be cancelled,
+  // so don't offer.
+  async _send(path, body) {
+    // Not crypto.randomUUID: browsers leave it out over plain http.
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    this._job = { id, slow: false, cancelling: false };
+    const timer = !body.commit && setTimeout(() => { this._job = { ...this._job, slow: true }; }, CANCEL_AFTER_MS);
+    try { return await this._post(path, { ...body, id }); }
+    finally { clearTimeout(timer); this._job = null; }
+  }
+
+  async _cancel() {
+    const job = this._job;
+    if (!job) return;
+    this._job = { ...job, cancelling: true };
+    let reason = "";
+    try {
+      const r = await this._post("/cancel", { id: job.id });
+      if (!r.cancelled) reason = r.reason;
+    } catch (e) { reason = `Could not cancel: ${e.message}`; }
+    // Only worth saying if it's still going; otherwise its own outcome is on show.
+    if (reason && this._job?.id === job.id) { this._notice = reason; this._job = { ...this._job, cancelling: false }; }
+  }
+
+  // Cancelling is what was asked for, not something gone wrong.
+  _failed(e) {
+    if (e.code === "cancelled") this._notice = "Cancelled.";
+    else this._error = e.message;
+  }
+
   async _format() {
     if (!this._isSql) return;
     const src = this._tab.sql;
@@ -532,18 +575,85 @@ class SqlWorkbench extends LitElement {
     const { id: tabId, sql } = this._tab;
     if (this._busy || !this._isSql || !sql.trim()) return;
     if (commit && !this._pending) return;
-    const db = this._dbPath;
+    const db = this._dbPath, started = Date.now();
+    const remember = (outcome) => { if (!this._serverHistory) addHistory(db, historyEntry(sql, outcome, started)); };
     this._error = ""; this._notice = ""; this._busy = true; this._result = null;
     try {
-      const r = await this._post("/run", { sql, commit, db });
+      const r = await this._send("/run", { sql, commit, db });
+      remember(r);
       if (r.mode === "write") this._notice = r.message;
-      if (r.capped) this._notice = `Showing the first ${r.maxRows} of ${r.rowCount} rows. Export gets all of them.`;
+      if (r.capped) this._notice = `Loaded the first ${r.rows.length.toLocaleString("en")} of ${r.rowCount.toLocaleString("en")} rows.${r.mode === "read" ? " Export gets all of them." : ""}`;
       // A committed change may have altered the schema, and will have the counts.
       if (r.committed) { this._loadTables(); this._loadCatalog(); }
       // Switched database while it ran: these rows belong to the old one.
       if (db === this._dbPath) this._result = { ...r, sql, tabId };
-    } catch (e) { this._error = e.message; }
+    } catch (e) {
+      this._failed(e);
+      if (e.code !== "db_changed") remember({ error: e.message, code: e.code });
+    }
     finally { this._busy = false; }
+  }
+
+  // ---- history --------------------------------------------------------------
+  async _openHistory() {
+    this._error = "";
+    try {
+      const entries = this._serverHistory ? (await this._get("/history")).entries : loadHistory(this._dbPath);
+      this._history = { entries, search: "" };
+      await this.updateComplete;
+      this.renderRoot.querySelector(".histsearch")?.focus();
+    } catch (e) { this._error = e.message; }
+  }
+  async _clearHistory() {
+    if (!confirm("Clear the query history for this database?")) return;
+    try {
+      if (this._serverHistory) await this._del("/history"); else clearHistory(this._dbPath);
+      this._history = { ...this._history, entries: [] };
+    } catch (e) { this._history = null; this._error = e.message; }
+  }
+  // In a tab of its own, never over your query - and not run.
+  _useHistory(entry) {
+    const t = sqlTab(entry.sql);
+    this._tabs = [...this._tabs, t];
+    this._active = t.id;
+    this._result = null;
+    this._history = null;
+    this.updateComplete.then(() => this._editor.focus());
+  }
+
+  _renderHistory() {
+    const h = this._history;
+    if (!h) return "";
+    const found = searchHistory(h.entries, h.search);
+    const outcome = (e) => {
+      if (e.kind === "error" || e.kind === "cancelled") return e.error;
+      const rows = e.rows === null ? "" : `${e.rows.toLocaleString("en")} row${e.rows === 1 ? "" : "s"} · `;
+      return `${rows}${e.ms.toLocaleString("en")}ms`;
+    };
+    return html`
+      <div class="modal" @click=${() => { this._history = null; }}>
+        <div class="dialog wide" role="dialog" aria-label="Query history" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead">
+            <h3>Query history</h3>
+            <input class="histsearch" type="search" placeholder="Search" aria-label="Search history" .value=${h.search}
+              @input=${(e) => { this._history = { ...h, search: e.target.value }; }}>
+            <button class="link" ?disabled=${!h.entries.length} @click=${() => this._clearHistory()}>Clear history</button>
+            <button class="link" @click=${() => { this._history = null; }}>Close</button>
+          </div>
+          <ul class="history">
+            ${found.slice(0, HISTORY_SHOWN).map((e) => html`
+              <li><button title="Open in a new tab" @click=${() => this._useHistory(e)}>
+                <span class="histmeta"><span class="kind ${e.kind}">${e.kind}</span>
+                  ${new Date(e.at).toLocaleString()} · ${outcome(e)}</span>
+                <code>${e.sql.trim().slice(0, 600)}</code></button></li>`)}
+          </ul>
+          <p class="dbody muted histfoot">${!h.entries.length ? "Nothing run yet. "
+            : !found.length ? "No matches. "
+            : found.length > HISTORY_SHOWN ? `Showing ${HISTORY_SHOWN} of ${found.length}; search to narrow it down. ` : ""}${this._serverHistory
+            ? "Saved beside the database, because the workbench was started with --history."
+            : "Kept until this browser tab closes. Start the workbench with --history to save it."}</p>
+        </div>
+      </div>`;
   }
 
   // ---- snippets -------------------------------------------------------------
@@ -619,7 +729,8 @@ class SqlWorkbench extends LitElement {
     if (!r?.rows?.length) return;
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
     const file = `query-${stamp}.${kind}`;
-    // The grid has it all: export exactly what's on screen. Otherwise have the
+    // Always the whole result, however the grid is sorted or filtered. If the page
+    // has it all, write it out here. Otherwise have the
     // server run the query again without the row cap or blob preview.
     if (r.mode !== "read" || !(r.capped || r.blobsCut)) {
       download(file, formatTable(r.columns, r.rows, kind));
@@ -627,10 +738,10 @@ class SqlWorkbench extends LitElement {
     }
     this._error = ""; this._notice = ""; this._busy = true;
     try {
-      const { text, rowCount } = await this._post("/export", { sql: r.sql, format: kind, db: this._dbPath });
+      const { text, rowCount } = await this._send("/export", { sql: r.sql, format: kind, db: this._dbPath });
       download(file, text);
-      this._notice = `Exported ${rowCount} rows.`;
-    } catch (e) { this._error = e.message; }
+      this._notice = `Exported ${rowCount.toLocaleString("en")} rows.`;
+    } catch (e) { this._failed(e); }
     finally { this._busy = false; }
   }
 
@@ -712,22 +823,28 @@ class SqlWorkbench extends LitElement {
           <button class="btn primary" ?disabled=${this._busy || !this._isSql || !tab.sql?.trim()}
             title="Run (Ctrl+Enter)"
             @click=${() => this._run(false)}>${this._busy ? "Running…" : "Run"}</button>
+          ${this._job?.slow ? html`<button class="btn" ?disabled=${this._job.cancelling} title="Stop this query"
+            @click=${() => this._cancel()}>${this._job.cancelling ? "Cancelling…" : "Cancel"}</button>` : ""}
           ${this._canWrite && this._pending
             ? html`<button class="btn commit" ?disabled=${this._busy} @click=${() => this._run(true)}
                 title="Re-run this statement and COMMIT the change">Run and Commit Change</button>`
             : ""}
           <button class="btn" ?disabled=${!this._isSql || !tab.sql?.trim()}
             @click=${() => this._saveSnippet()}>Save snippet</button>
+          <button class="btn" title="Queries you've run against this database" @click=${() => this._openHistory()}>History</button>
           <span class="spacer"></span>
           ${this._shown?.rows?.length
             ? html`
-              <button class="btn" ?disabled=${this._busy} @click=${() => this._export("csv")}>Export CSV</button>
-              <button class="btn" ?disabled=${this._busy} @click=${() => this._export("txt")}>Export text</button>`
+              <button class="btn" ?disabled=${this._busy} title="Download the whole result, whatever the grid is filtered to"
+                @click=${() => this._export("csv")}>Export CSV</button>
+              <button class="btn" ?disabled=${this._busy} title="Download the whole result, whatever the grid is filtered to"
+                @click=${() => this._export("txt")}>Export text</button>`
             : ""}
         </div>
 
         ${guard([this._shown, this._pending, this._wrapCells], () => this._renderResult())}
         ${this._renderCellModal()}
+        ${this._renderHistory()}
         ${this._renderSchemaDoc()}
         ${this._renderProjectInfo()}
       </section>
@@ -772,21 +889,7 @@ class SqlWorkbench extends LitElement {
 
   async _copy(text, ev) {
     const btn = ev.currentTarget;
-    let ok = false;
-    try { await navigator.clipboard.writeText(text); ok = true; } catch { ok = false; }
-    if (!ok) {
-      // Fallback for non-secure contexts / older browsers.
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        this.renderRoot.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        ta.remove();
-      } catch { ok = false; }
-    }
+    const ok = await copyText(text, this.renderRoot);
     const prev = btn.textContent;
     btn.textContent = ok ? "Copied!" : "Copy failed";
     btn.classList.toggle("ok", ok);
@@ -923,45 +1026,11 @@ class SqlWorkbench extends LitElement {
   }
 
   _renderGrid(r) {
-    return html`
-      <div class="resultwrap">
-        <p class="resultmeta">
-          ${r.rowCount} row(s) · ${r.ms}ms${r.capped ? ` · showing first ${r.maxRows}` : ""}
-          <label class="wraptoggle"
-            title="Off: values longer than ${MAX_CELL} characters are shortened, click one to see it in full.
-On: long values wrap over several lines instead.">
-            <input type="checkbox" .checked=${this._wrapCells}
-              @change=${(e) => { this._wrapCells = e.target.checked; this._persist(); }} />
-            Wrap long values <span class="hint">(off: first ${MAX_CELL} chars)</span>
-          </label>
-        </p>
-        <div class="grid">
-          <table class="results ${this._wrapCells ? "wrapped" : ""}">
-            <thead>
-              <tr>${r.columns.map((c) => html`<th>${c}</th>`)}</tr>
-            </thead>
-            <tbody>
-              ${r.rows.map((row) => html`<tr>${r.columns.map((c, i) => this._cell(c, row[i]))}</tr>`)}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
-  }
-
-  _cell(column, value) {
-    if (value === null || value === undefined) return html`<td class="null">null</td>`;
-    const s = displayValue(value);
-    // Wrap mode shows the whole value over as many lines as it needs, so there is
-    // nothing to truncate and no click-through needed.
-    if (this._wrapCells) return html`<td class="wrap">${s}</td>`;
-    if (s.length <= MAX_CELL) return html`<td>${s}</td>`;
-    return html`
-      <td>
-        <button class="cellmore" title="Click to show the full value"
-          @click=${() => { this._cellView = { column, value: s }; }}>${s.slice(0, MAX_CELL)}…</button>
-      </td>
-    `;
+    let view = this._gridViews.get(r.tabId);
+    if (!view) this._gridViews.set(r.tabId, view = newView());
+    return html`<wb-grid .result=${r} .view=${view} .context=${() => ({ sql: r.sql, catalog: this._catalog })} ?wrap=${this._wrapCells}
+      @open-cell=${(e) => { this._cellView = e.detail; }}
+      @wrap-change=${(e) => { this._wrapCells = e.detail; }}></wb-grid>`;
   }
 
   _renderSchemaDoc() {
@@ -1171,28 +1240,20 @@ On: long values wrap over several lines instead.">
     .writemsg.pending { color: var(--amber-ink); }
     .norows { margin: 0; }
 
-    .resultwrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-    .resultmeta { font-size: 12px; color: var(--muted); margin: 0 0 4px; flex-shrink: 0; }
-    .grid { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
-    table.results { font-size: 12px; border-collapse: collapse; white-space: nowrap; }
-    table.results thead { position: sticky; top: 0; background: #f9fafb; }
-    table.results th { text-align: left; color: var(--dim); border-bottom: 1px solid var(--border);
-      padding: 4px 8px; font-weight: 500; }
-    table.results td { padding: 2px 8px; border-bottom: 1px solid var(--border); }
-    table.results tbody tr:nth-child(even) { background: #f1f5f9; }
-    table.results tbody tr:hover { background: #e0f2fe; }
-    table.results td.null { color: #9ca3af; font-style: italic; }
-    .cellmore { background: none; border: 0; padding: 0; color: var(--slate); text-align: left;
-      text-decoration: underline dotted; text-underline-offset: 2px; }
-    /* Wrap mode: let long values run onto several lines, but cap the column so one
-       description can't push the rest of the row off screen. */
-    table.results.wrapped { white-space: normal; }
-    table.results td.wrap { white-space: pre-wrap; overflow-wrap: anywhere;
-      max-width: ${unsafeCSS(WRAP_COL_WIDTH)}; vertical-align: top; }
-    .wraptoggle { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px;
-      cursor: pointer; user-select: none; }
-    .wraptoggle input { margin: 0; cursor: pointer; }
-    .wraptoggle .hint { color: #9ca3af; }
+    .histsearch { flex: 1; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 6px; }
+    .history { flex: 1; overflow: auto; margin: 0; padding: 0; list-style: none; }
+    .history button { display: block; width: 100%; text-align: left; padding: 7px 12px; background: none; border: 0;
+      border-bottom: 1px solid var(--border); }
+    .history button:hover, .history button:focus-visible { background: #f1f5f9; outline: none; }
+    .history code { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+      margin-top: 3px; padding: 0; background: none; white-space: pre-wrap; overflow-wrap: anywhere;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .histmeta { font-size: 11px; color: var(--muted); }
+    .kind { padding: 0 6px; border-radius: 999px; background: #f3f4f6; color: var(--dim); }
+    .kind.commit { background: #dcfce7; color: #166534; }
+    .kind.preview { background: var(--amber-bg); color: var(--amber-ink); }
+    .kind.error { background: #fef2f2; color: #991b1b; }
+    .dbody.histfoot { margin: 0; padding: 8px 12px; border-top: 1px solid var(--border); }
 
     .modal { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.4);
       display: flex; align-items: center; justify-content: center; padding: 24px; }

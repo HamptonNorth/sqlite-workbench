@@ -22,7 +22,7 @@ process.on("exit", () => { for (const c of killable) c.kill("SIGKILL"); });
  * @param {object} [o]
  * @param {boolean} [o.canKill]    true for reads: enables timeout and signal
  * @param {number} [o.timeoutMs]   0 = no limit
- * @param {AbortSignal} [o.signal] aborted when the browser goes away
+ * @param {AbortSignal} [o.signal] aborted by Cancel, or when the browser goes away
  * @returns {Promise<{status:number, body:object}>}
  */
 export async function runJob(job, { canKill = false, timeoutMs = 0, signal } = {}) {
@@ -58,6 +58,7 @@ export async function runJob(job, { canKill = false, timeoutMs = 0, signal } = {
       };
     }
     try { return JSON.parse(out); } catch { /* died before answering */ }
+    if (canKill && signal?.aborted) return { status: 400, body: { error: "Cancelled.", code: "cancelled" } };
     return { status: 500, body: { error: `The query process stopped unexpectedly. ${err.trim().split("\n").pop()}`.trim() } };
   } finally {
     clearTimeout(timer);

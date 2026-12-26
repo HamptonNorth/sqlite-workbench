@@ -31,9 +31,9 @@ and an [operations workflow](docs/OPERATIONS.md) for doing it on a remote server
 The single most important idea: **a read-only user runs on a SQLite connection
 opened `{ readonly: true }`.** SQLite itself then refuses any write, no matter
 what SQL is typed — even a disguised one like `WITH x AS (SELECT 1) DELETE …`.
-The connection is the boundary, **not** string-matching on the SQL. (Statement
-sniffing exists only to give a friendly error and pick the read-vs-write path;
-it is never the security control.) The test that proves this lives in
+The connection is the boundary, **not** classifying the SQL. (Asking SQLite
+whether a statement only reads exists to give a friendly error and pick the
+read-vs-write path; it is never the security control.) The test that proves this lives in
 [`test/safety.test.js`](test/safety.test.js) and is the definition of done.
 
 Layered on top:
@@ -42,18 +42,20 @@ Layered on top:
 |---|---|
 | Read-only connection | SQLite refuses writes on it — the hard boundary for read users |
 | `--write` flag | No write connection is even opened without it |
-| Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" and changes nothing |
+| Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" (and how many more via triggers and cascades) and changes nothing. Only the exact SQL you previewed can be committed |
 | Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run) |
 | Audit trail | Every executed statement recorded (who / sql / rows / committed / snapshot) |
 | Row cap + `busy_timeout` | A runaway query can't flood the browser or wedge the host app |
+| One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`. Writes are never stopped part-way |
+| Same-site requests only | Other websites open in your browser can't call the API: foreign `Origin` and unexpected `Host` headers are refused |
 
-Snippets and the audit trail live in a **sidecar file** (`<db>.workbench.sqlite`)
-next to your database — the tool never creates tables in the target schema
+Snippets and the audit trail live in a **sidecar file** (`.workbench/<db>.sqlite`)
+beside your database — the tool never creates tables in the target schema
 uninvited.
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.3 (uses `bun:sqlite`; the UI is bundled in-process,
+- [Bun](https://bun.sh) ≥ 1.5 (uses `bun:sqlite`; the UI is bundled in-process,
   no separate build step, no CDN).
 
 ## Quick start
@@ -85,6 +87,12 @@ Options:
   --data-dir <path>    databases the UI may switch to (default: the DB's folder)
   --set-wal            switch the DB to WAL journal mode (persistent; explicit opt-in)
   --snippets-in-db     store snippets in the target DB instead of the sidecar
+  --persist-tabs       keep open tabs and their SQL across browser restarts
+  --query-timeout <s>  stop a read query after this long (default: 30; 0 = never)
+  --allow-host <name>  also accept requests addressed to this hostname, e.g.
+                       behind a reverse proxy (repeatable; localhost and IP
+                       addresses always work)
+  -v, --version        show version
   -h, --help           show help
 ```
 
@@ -93,14 +101,16 @@ Options:
 - Full-viewport, desktop-only layout: tables/snippets sidebar, tabbed editor,
   drag-to-resize splitter, results grid.
 - **Format** (via `sql-formatter`), **Check** (parse-only), **Run**, and — for a
-  write — **Run and Commit Change** (the two-step commit).
+  write — **Run and Commit Change** (the two-step commit). `Ctrl+Enter` runs; it never
+  commits.
 - **Schema-aware autocomplete**: type `p.` and get the columns of whatever `p`
   aliases in the `FROM`/`JOIN` clause (it reads aliases wherever they appear, so
   it works before you've finished the query); a bare word suggests table names
   and the columns of tables already in scope. `Ctrl+Space` asks explicitly,
   `↑`/`↓` choose, `Enter`/`Tab` accept (`Ctrl+Z` undoes), `Esc` dismisses.
 - Results grid: both-axis scroll, single-line rows, long cells truncated with a
-  click-for-full-value modal, zebra striping, CSV / text export.
+  click-for-full-value modal, zebra striping. CSV / text export covers the whole
+  result, past the grid's 1,000-row cap.
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
   statements.
@@ -108,8 +118,8 @@ Options:
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or
   see the ops commands for a remote project.
-- Tab state persists across refresh via `sessionStorage` (snippets are the
-  durable path).
+- Tab state persists across refresh via `sessionStorage`; `--persist-tabs` keeps
+  it across browser restarts too, in the sidecar.
 
 ## Supporting a remote database
 
@@ -148,7 +158,7 @@ SQLite is single-writer. So:
 ## Development
 
 ```bash
-bun test            # runs test/safety.test.js — the safety guarantees
+bun test            # test/safety.test.js holds the safety guarantees
 ```
 
 Layout:
@@ -159,9 +169,12 @@ src/server/
   core.js             # framework-agnostic request handlers (the safety core)
   sqlite.js           # bun:sqlite: ro/rw connections, snapshots, WAL check
   server.js           # Bun.serve wrapper; switchable connection; serves the UI
-  sidecar.js          # <db>.workbench.sqlite: audit trail + snippets
+  exec.js             # runs each statement in its own process (exec-child.js)
+  guard.js            # refuses requests from other websites
+  sidecar.js          # .workbench/<db>.sqlite: audit trail + snippets
   registry.js         # project registry loader
   opsplan.js          # generates the runnable ops scripts
+src/shared/values.js  # how values travel, display and export
 src/client/
   workbench.js        # the Shadow-DOM <sqlite-workbench> web component
   index.html          # minimal shell that mounts it

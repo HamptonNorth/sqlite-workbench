@@ -93,6 +93,22 @@ export function openSqlite({
     return _ro;
   }
 
+  // Compile a statement without running it, and report what SQLite says about it.
+  // On a throwaway readonly handle: some pragmas take effect while being
+  // compiled, and those mustn't stick to the long-lived connection.
+  function inspect(sql) {
+    const probe = new Database(path, { readonly: true });
+    try {
+      probe.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
+      const stmt = probe.prepare(sql);
+      const info = { readonly: stmt.readonly, reader: stmt.reader };
+      stmt.finalize();
+      return info;
+    } finally {
+      probe.close();
+    }
+  }
+
   // The read/write handle. Only reachable when the process was started --write,
   // so a read-only deployment can't even open a writable connection.
   let _rw = null;
@@ -170,6 +186,7 @@ export function openSqlite({
     canWrite: write,
     readonlyDb,
     writeDb,
+    inspect,
     takeSnapshot,
     listTables,
     close,

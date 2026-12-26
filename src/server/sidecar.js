@@ -78,6 +78,8 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
     if (!db) {
       mkdirSync(dirname(path), { recursive: true });
       db = new Database(path);
+      // Each write is audited from its own process, alongside the server's handle.
+      db.exec("PRAGMA busy_timeout = 5000");
       db.exec("PRAGMA journal_mode = WAL");
       db.exec(`
         CREATE TABLE IF NOT EXISTS audit (

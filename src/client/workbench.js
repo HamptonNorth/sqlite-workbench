@@ -19,6 +19,7 @@
 
 import { LitElement, html, css, unsafeCSS } from "lit";
 import { completionsFor } from "./complete.js";
+import { displayValue, formatTable } from "../shared/values.js";
 
 // Result cells are shown in full up to this length; only longer values are cut
 // with an ellipsis, click for the rest. Most values (names, codes, prices, dates)
@@ -42,18 +43,6 @@ function shQuote(a) {
   return /[^A-Za-z0-9_@%+=:,./-]/.test(s) ? `'${s.replace(/'/g, "'\\''")}'` : s;
 }
 
-// ---- CSV / text export -----------------------------------------------------
-function csvCell(v) {
-  const s = v === null || v === undefined ? "" : String(v);
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-function toCsv(columns, rows) {
-  return [columns.map(csvCell).join(","), ...rows.map((r) => columns.map((c) => csvCell(r[c])).join(","))].join("\n");
-}
-function toTsv(columns, rows) {
-  const cell = (v) => (v === null || v === undefined ? "" : String(v).replace(/\t/g, " "));
-  return [columns.join("\t"), ...rows.map((r) => columns.map((c) => cell(r[c])).join("\t"))].join("\n");
-}
 function download(name, text) {
   const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
   const a = Object.assign(document.createElement("a"), { href: url, download: name });
@@ -182,6 +171,7 @@ class SqlWorkbench extends LitElement {
     this._version = "";
     this._schema = {};
     this._ac = null;
+    this._dbPath = undefined;   // the database this page is showing
   }
 
   async connectedCallback() {
@@ -275,6 +265,14 @@ class SqlWorkbench extends LitElement {
 
   get _tab() { return this._tabs.find((t) => t.id === this._active) ?? this._tabs[0]; }
   get _isSql() { return this._tab?.kind === "sql"; }
+  // The last result, only while its own tab is showing.
+  get _shown() { return this._result?.tabId === this._active ? this._result : null; }
+  // A previewed write that may be committed: only while the editor still holds
+  // exactly the SQL that was previewed.
+  get _pending() {
+    const r = this._shown;
+    return r?.mode === "write" && !r.committed && r.sql === this._tab.sql ? r : null;
+  }
 
   // ---- API ------------------------------------------------------------------
   async _api(method, path, body) {
@@ -296,6 +294,7 @@ class SqlWorkbench extends LitElement {
       const caps = await this._get("/capabilities");
       this._canWrite = !!caps.canWrite;
       this._version = caps.version ?? "";
+      this._dbPath = caps.database?.path;
       this._persistTabs = !!caps.persistTabs;
     } catch { this._canWrite = false; }
     await this._restoreTabs();
@@ -486,6 +485,13 @@ class SqlWorkbench extends LitElement {
   }
 
   _acKeydown(e) {
+    // Ctrl+Enter runs. For a write that's the preview - never a commit.
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      this._acClose();
+      this._run(false);
+      return;
+    }
     // Ctrl+Space asks for suggestions where typing alone wouldn't offer them.
     if (e.code === "Space" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -558,12 +564,17 @@ class SqlWorkbench extends LitElement {
   }
 
   async _run(commit = false) {
+    const { id: tabId, sql } = this._tab;
+    if (this._busy || !this._isSql || !sql.trim()) return;
+    if (commit && !this._pending) return;
+    const db = this._dbPath;
     this._error = ""; this._notice = ""; this._busy = true; this._result = null;
     try {
-      const r = await this._post("/run", { sql: this._tab.sql, commit });
-      this._result = r;
+      const r = await this._post("/run", { sql, commit, db });
       if (r.mode === "write") this._notice = r.message;
-      if (r.capped) this._notice = `Showing the first ${r.maxRows} of ${r.rowCount} rows.`;
+      if (r.capped) this._notice = `Showing the first ${r.maxRows} of ${r.rowCount} rows. Export gets all of them.`;
+      // Switched database while it ran: these rows belong to the old one.
+      if (db === this._dbPath) this._result = { ...r, sql, tabId };
     } catch (e) { this._error = e.message; }
     finally { this._busy = false; }
   }
@@ -636,12 +647,24 @@ class SqlWorkbench extends LitElement {
     }
   }
 
-  _export(kind) {
-    const r = this._result;
+  async _export(kind) {
+    const r = this._shown;
     if (!r?.rows?.length) return;
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-    if (kind === "csv") download(`query-${stamp}.csv`, toCsv(r.columns, r.rows));
-    else download(`query-${stamp}.txt`, toTsv(r.columns, r.rows));
+    const file = `query-${stamp}.${kind}`;
+    // The grid has it all: export exactly what's on screen. Otherwise have the
+    // server run the query again without the row cap or blob preview.
+    if (r.mode !== "read" || !(r.capped || r.blobsCut)) {
+      download(file, formatTable(r.columns, r.rows, kind));
+      return;
+    }
+    this._error = ""; this._notice = ""; this._busy = true;
+    try {
+      const { text, rowCount } = await this._post("/export", { sql: r.sql, format: kind, db: this._dbPath });
+      download(file, text);
+      this._notice = `Exported ${rowCount} rows.`;
+    } catch (e) { this._error = e.message; }
+    finally { this._busy = false; }
   }
 
   // ---- render ---------------------------------------------------------------
@@ -727,18 +750,19 @@ class SqlWorkbench extends LitElement {
             title="Pretty-print this SQL (Ctrl+Z undoes it)" @click=${() => this._format()}>Format</button>
           <button class="btn" ?disabled=${this._busy || !this._isSql} @click=${() => this._check()}>Check</button>
           <button class="btn primary" ?disabled=${this._busy || !this._isSql || !tab.sql?.trim()}
+            title="Run (Ctrl+Enter)"
             @click=${() => this._run(false)}>${this._busy ? "Running…" : "Run"}</button>
-          ${this._canWrite && this._result?.mode === "write" && !this._result.committed
-            ? html`<button class="btn commit" @click=${() => this._run(true)}
+          ${this._canWrite && this._pending
+            ? html`<button class="btn commit" ?disabled=${this._busy} @click=${() => this._run(true)}
                 title="Re-run this statement and COMMIT the change">Run and Commit Change</button>`
             : ""}
           <button class="btn" ?disabled=${!this._isSql || !tab.sql?.trim()}
             @click=${() => this._saveSnippet()}>Save snippet</button>
           <span class="spacer"></span>
-          ${this._result?.rows?.length
+          ${this._shown?.rows?.length
             ? html`
-              <button class="btn" @click=${() => this._export("csv")}>Export CSV</button>
-              <button class="btn" @click=${() => this._export("txt")}>Export text</button>`
+              <button class="btn" ?disabled=${this._busy} @click=${() => this._export("csv")}>Export CSV</button>
+              <button class="btn" ?disabled=${this._busy} @click=${() => this._export("txt")}>Export text</button>`
             : ""}
         </div>
 
@@ -885,7 +909,7 @@ class SqlWorkbench extends LitElement {
     const cls = ["tab", t.kind === "schema" ? "schema" : "query", on ? "on" : ""].join(" ");
     return html`
       <span class=${cls}>
-        <button class="tabname" @click=${() => { this._active = t.id; this._result = null; }}>
+        <button class="tabname" @click=${() => { this._active = t.id; }}>
           ${t.kind === "schema" ? html`<span class="ico">▤</span>` : ""}${t.name}
         </button>
         ${this._tabs.length > 1
@@ -910,7 +934,7 @@ class SqlWorkbench extends LitElement {
                 <td class="mono">${c.name}</td>
                 <td class="dim">${c.type}</td>
                 <td class="dim">${c.notnull ? "yes" : ""}</td>
-                <td class="dim">${c.dflt_value ?? ""}</td>
+                <td class="dim">${c.generated ? "(generated)" : c.dflt_value ?? ""}</td>
                 <td class="dim">${c.pk ? "yes" : ""}</td>
               </tr>
             `)}
@@ -926,12 +950,20 @@ class SqlWorkbench extends LitElement {
   }
 
   _renderResult() {
-    const r = this._result;
+    const r = this._shown;
     if (!r) return "";
     if (r.mode === "write") {
-      return html`<p class="writemsg ${r.committed ? "ok" : "pending"}">${r.message}</p>`;
+      const stale = !r.committed && !this._pending;
+      return html`
+        <p class="writemsg ${r.committed ? "ok" : "pending"}">${stale
+          ? "The SQL has changed since this preview. Run it again to see what it would do before committing."
+          : r.message}</p>
+        ${r.columns?.length && !stale ? this._renderGrid(r) : ""}`;
     }
-    if (!r.rows.length) return html`<p class="muted norows">No rows. (${r.ms}ms)</p>`;
+    return this._renderGrid(r);
+  }
+
+  _renderGrid(r) {
     return html`
       <div class="resultwrap">
         <p class="resultmeta">
@@ -950,7 +982,7 @@ On: long values wrap over several lines instead.">
               <tr>${r.columns.map((c) => html`<th>${c}</th>`)}</tr>
             </thead>
             <tbody>
-              ${r.rows.map((row) => html`<tr>${r.columns.map((c) => this._cell(c, row[c]))}</tr>`)}
+              ${r.rows.map((row) => html`<tr>${r.columns.map((c, i) => this._cell(c, row[i]))}</tr>`)}
             </tbody>
           </table>
         </div>
@@ -960,7 +992,7 @@ On: long values wrap over several lines instead.">
 
   _cell(column, value) {
     if (value === null || value === undefined) return html`<td class="null">null</td>`;
-    const s = String(value);
+    const s = displayValue(value);
     // Wrap mode shows the whole value over as many lines as it needs, so there is
     // nothing to truncate and no click-through needed.
     if (this._wrapCells) return html`<td class="wrap">${s}</td>`;

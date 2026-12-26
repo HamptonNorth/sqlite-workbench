@@ -25,7 +25,8 @@ import {
   handleUpdateSnippet,
   handleDeleteSnippet,
   MAX_ROWS,
-  looksReadOnly,
+  isRead,
+  runRead,
   splitCount,
 } from "../src/server/core.js";
 
@@ -62,9 +63,18 @@ afterAll(() => {
 
 describe("statement classification (UX only)", () => {
   it("recognises read starters incl. leading CTE, and counts statements", () => {
-    expect(looksReadOnly("SELECT 1")).toBe(true);
-    expect(looksReadOnly("  with x as (select 1) select * from x")).toBe(true);
-    expect(looksReadOnly("DELETE FROM users")).toBe(false);
+    for (const sql of [
+      "SELECT 1", "  with x as (select 1) select * from x", "-- note\nVALUES (1)",
+      "EXPLAIN QUERY PLAN SELECT 1", "PRAGMA integrity_check", "PRAGMA table_xinfo(users)",
+      "PRAGMA user_version", "PRAGMA main.page_count;",
+    ]) expect([sql, isRead(reader, sql)]).toEqual([sql, true]);
+    for (const sql of [
+      "DELETE FROM users", "WITH x AS (SELECT 1) DELETE FROM users", "BEGIN", "ATTACH ':memory:' AS z",
+      "INSERT INTO users (name) VALUES ('q') RETURNING id", "PRAGMA user_version = 5",
+      // SQLite itself calls these read-only, but they change the connection:
+      "PRAGMA locking_mode = EXCLUSIVE", "PRAGMA locking_mode(EXCLUSIVE)",
+      "PRAGMA locking_mode /* x */ = EXCLUSIVE", "PRAGMA/**/locking_mode=EXCLUSIVE", "PRAGMA busy_timeout = 1",
+    ]) expect([sql, isRead(reader, sql)]).toEqual([sql, false]);
     expect(splitCount("SELECT 1")).toBe(1);
     expect(splitCount("SELECT 1;")).toBe(1);          // trailing ; is one statement
     expect(splitCount("SELECT 1; SELECT 2")).toBe(2);
@@ -92,7 +102,7 @@ describe("read path", () => {
     expect(status).toBe(200);
     expect(body.mode).toBe("read");
     expect(body.columns).toEqual(["a", "b"]);
-    expect(body.rows[0]).toEqual({ a: 1, b: "x" });
+    expect(body.rows).toEqual([[1, "x"]]);
     expect(typeof body.ms).toBe("number");
   });
 
@@ -126,19 +136,27 @@ describe("READ-ONLY IS ENFORCED BY THE CONNECTION, not the sniffer", () => {
     expect(res.body.code).toBe("read_only");
   });
 
-  it("(b) a write disguised as read-only (leading CTE) slips the sniffer - and SQLite still refuses it", () => {
-    // looksReadOnly() is fooled on purpose here...
-    expect(looksReadOnly("WITH x AS (SELECT 1) DELETE FROM users WHERE id = -1")).toBe(true);
-    // ...so the statement reaches the readonly CONNECTION, which rejects it.
+  it("(b) a disguised write (leading CTE) gets the same 403", () => {
     const res = handleRun(reader, {
       sql: "WITH x AS (SELECT 1) DELETE FROM users WHERE id = -1",
       canWrite: false,
     });
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/readonly database/i);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("read_only");
+  });
 
-    // Belt and braces: the raw readonly handle refuses it too, proving the
-    // guarantee is the connection itself and not anything in the handler.
+  it("(c) a write that gets PAST classification is still refused, by SQLite", () => {
+    // Skip the classifier entirely and push writes down the read path.
+    for (const sql of [
+      "DELETE FROM users WHERE id = -1",
+      "WITH x AS (SELECT 1) DELETE FROM users WHERE id = -1",
+      "INSERT INTO users (name) VALUES ('z') RETURNING id",
+    ]) {
+      const res = runRead(reader, sql);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/readonly database/i);
+    }
+    // ...and the raw handle, with no handler code involved at all.
     expect(() => reader.readonlyDb().query("WITH x AS (SELECT 1) DELETE FROM users").run()).toThrow(
       /readonly database/i
     );
@@ -151,7 +169,7 @@ describe("READ-ONLY IS ENFORCED BY THE CONNECTION, not the sniffer", () => {
     const res = handleRun(reader, { sql: "INSERT INTO users (name) VALUES ('z')", canWrite: true });
     expect(res.status).toBe(403);
     expect(res.body.code).toBe("read_only");
-    expect(handleRun(reader, { sql: "SELECT COUNT(*) AS n FROM users WHERE name='z'" }).body.rows[0].n).toBe(0);
+    expect(handleRun(reader, { sql: "SELECT COUNT(*) AS n FROM users WHERE name='z'" }).body.rows[0][0]).toBe(0);
   });
 });
 
@@ -181,13 +199,13 @@ describe("write path (--write): rolls back unless committed", () => {
       expect(dry.body.committed).toBe(false);
       expect(dry.body.rowsAffected).toBe(1);
       expect(dry.body.snapshot).toBe(null);        // dry runs are not snapshotted
-      expect(handleRun(w, { sql: "SELECT COUNT(*) AS n FROM t" }).body.rows[0].n).toBe(0);
+      expect(handleRun(w, { sql: "SELECT COUNT(*) AS n FROM t" }).body.rows[0][0]).toBe(0);
 
       // commit -> persists
       const wet = handleRun(w, { sql: "INSERT INTO t (v) VALUES ('wet')", canWrite: true, commit: true, onExecute: on });
       expect(wet.body.committed).toBe(true);
       expect(wet.body.rowsAffected).toBe(1);
-      expect(handleRun(w, { sql: "SELECT COUNT(*) AS n FROM t" }).body.rows[0].n).toBe(1);
+      expect(handleRun(w, { sql: "SELECT COUNT(*) AS n FROM t" }).body.rows[0][0]).toBe(1);
 
       // both executions were audited, flagged correctly
       expect(audits.length).toBe(2);
@@ -226,11 +244,10 @@ describe("write path (--write): rolls back unless committed", () => {
   it("a disguised write is refused even on a writable process unless the user may write", () => {
     const { w, cleanup } = makeWriter();
     try {
-      // read-only user (canWrite:false) hitting a writable process: the leading-CTE
-      // write looks read-only, reaches the readonly connection, and is refused.
+      // read-only user (canWrite:false) hitting a writable process.
       const res = handleRun(w, { sql: "WITH x AS (SELECT 1) DELETE FROM t", canWrite: false });
-      expect(res.status).toBe(400);
-      expect(res.body.error).toMatch(/readonly database/i);
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("read_only");
     } finally { cleanup(); }
   });
 });

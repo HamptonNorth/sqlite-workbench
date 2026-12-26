@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 import { readdirSync, existsSync, statSync } from "node:fs";
 import { resolve, join, basename, sep } from "node:path";
 import {
-  handleTables, handleColumns, handleSchema, handleCheck, handleRun,
+  handleTables, handleColumns, handleSchema, handleCheck, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
 import { loadProjects, getProject } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION } from "./version.js";
+import { refuse } from "./guard.js";
+import { runJob } from "./exec.js";
 
 // Connectable databases in the data dir: .db / .sqlite files, minus the
 // workbench's own sidecars. Presentational - path guards on /connect are the
@@ -147,8 +149,12 @@ async function readJson(req) {
  * @param {object} [opts.policy] { canRead(req), canWrite(req), whoOf(req),
  *   isAdmin(req) } - Slice 6 injects real auth here. Defaults: read allowed
  *   (localhost dev), write follows --write, identity null, not admin.
+ * @param {number} [opts.queryTimeoutMs] stop a read after this long; 0 = never
+ * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
+ *   reach us (see guard.js); localhost and IP addresses always work.
  */
-export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false } = {}) {
+export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
+  queryTimeoutMs = 30_000, allowHosts = [] } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
@@ -159,12 +165,25 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
   const whoOf = policy?.whoOf ?? (() => null);
   const isAdmin = policy?.isAdmin ?? (() => false);
 
+  const hosts = [host, ...allowHosts];
+
+  // The database can be switched from another window (it's one connection for the
+  // whole server). A page still showing the old one must not run - least of all
+  // commit - against the new one, so it says which database it means.
+  const wrongDb = (c, db) =>
+    db !== undefined && db !== c.dbPath
+      ? json({ error: `Not run: the workbench is now connected to ${basename(c.dbPath)}, switched from another window. Reload the page.`, code: "db_changed" }, 409)
+      : null;
+
   const currentDb = () => ({ name: basename(conn.dbPath), path: conn.dbPath });
 
   const server = Bun.serve({
     hostname: host,
     port,
-    async fetch(req) {
+    async fetch(req, srv) {
+      const refused = refuse(req, { allowHosts: hosts });
+      if (refused) return json({ error: refused.error }, refused.status);
+
       const url = new URL(req.url);
       const { pathname } = url;
       const method = req.method;
@@ -257,13 +276,31 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
 
         if (method === "POST" && route === "/run") {
           const body = await readJson(req);
-          return send(handleRun(conn.sqlite, {
-            sql: body.sql,
-            commit: body.commit === true,
-            canWrite: canWrite(req),
-            who: whoOf(req),
-            onExecute: conn.sidecar.appendAudit,
-          }));
+          const c = conn;
+          const wrong = wrongDb(c, body.db);
+          if (wrong) return wrong;
+          // Reads can be stopped; a write is always left to finish.
+          let canKill = true;
+          try { canKill = isRead(c.sqlite, body.sql); } catch { /* the job reports the error */ }
+          srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
+          return send(await runJob(
+            {
+              op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true,
+              write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
+            },
+            { canKill, timeoutMs: queryTimeoutMs, signal: req.signal },
+          ));
+        }
+
+        if (method === "POST" && route === "/export") {
+          const body = await readJson(req);
+          const wrong = wrongDb(conn, body.db);
+          if (wrong) return wrong;
+          srv.timeout(req, 0);
+          return send(await runJob(
+            { op: "export", dbPath: conn.dbPath, sql: body.sql, format: body.format },
+            { canKill: true, timeoutMs: queryTimeoutMs, signal: req.signal },
+          ));
         }
 
         // ---- snippets (sidecar store) ----

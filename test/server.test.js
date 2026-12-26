@@ -1,0 +1,123 @@
+// The HTTP layer: who may call it, and that one slow query can't take it down.
+
+import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openSqlite } from "../src/server/sqlite.js";
+import { openSidecar } from "../src/server/sidecar.js";
+import { startServer } from "../src/server/server.js";
+
+const SLOW = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";   // never ends
+let dir, path, server, at;
+
+function start(opts = {}) {
+  const makeConnection = (dbPath) => {
+    const sqlite = openSqlite({ dbPath, write: opts.write ?? true });
+    const sidecar = openSidecar(dbPath);
+    return { dbPath, sqlite, sidecar, close() { sqlite.close(); sidecar.close(); } };
+  };
+  return startServer({
+    connection: makeConnection(path), makeConnection, dataDir: dir,
+    host: "127.0.0.1", port: 0, queryTimeoutMs: 700, ...opts,
+  });
+}
+const post = (route, body, headers = {}) =>
+  fetch(`${at}/api${route}`, {
+    method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+const rowCount = () => {
+  const d = new Database(path, { readonly: true });
+  try { return d.query("SELECT count(*) AS n FROM t").get().n; } finally { d.close(); }
+};
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), "sqlite-wb-h-"));
+  path = join(dir, "h.sqlite");
+  for (const p of [path, join(dir, "other.sqlite")]) {
+    const seed = new Database(p);
+    seed.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2)");
+    seed.close();
+  }
+  server = start();
+  at = `http://127.0.0.1:${server.port}`;
+});
+afterAll(() => { server.stop(true); rmSync(dir, { recursive: true, force: true }); });
+
+describe("other websites can't use the API", () => {
+  const wipe = { sql: "DELETE FROM t", commit: true };
+
+  it("refuses a cross-site write, however it's dressed up", async () => {
+    expect((await post("/run", wipe, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await post("/run", wipe, { origin: "null" })).status).toBe(403);
+    expect((await post("/run", wipe, { origin: "http://127.0.0.1:1" })).status).toBe(403);   // another local app
+    expect((await post("/run", wipe, { "content-type": "text/plain" })).status).toBe(415);
+    expect(rowCount()).toBe(2);
+  });
+
+  it("refuses a rebound hostname, for reads and the page itself", async () => {
+    const headers = { host: "evil.example" };
+    expect((await fetch(`${at}/api/columns`, { headers })).status).toBe(403);
+    expect((await fetch(`${at}/`, { headers })).status).toBe(403);
+  });
+
+  it("accepts our own page, localhost, and names given with --allow-host", async () => {
+    expect((await post("/run", { sql: "SELECT 1" }, { origin: at })).status).toBe(200);
+    expect((await fetch(`${at}/api/tables`, { headers: { host: "localhost:9999" } })).status).toBe(200);
+    const proxied = start({ allowHosts: ["db.internal"] });
+    try {
+      const res = await fetch(`http://127.0.0.1:${proxied.port}/api/tables`, { headers: { host: "DB.internal" } });
+      expect(res.status).toBe(200);
+    } finally { proxied.stop(true); }
+  });
+});
+
+describe("running statements", () => {
+  it("stays responsive during a runaway query, and stops it", async () => {
+    const slow = post("/run", { sql: SLOW });
+    await Bun.sleep(150);
+    const t = performance.now();
+    expect((await fetch(`${at}/api/health`)).status).toBe(200);
+    expect(performance.now() - t).toBeLessThan(300);
+    const res = await slow;
+    expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe("timeout");
+  });
+
+  it("previews, commits and audits a write", async () => {
+    const sql = "INSERT INTO t VALUES (3)";
+    expect((await (await post("/run", { sql })).json()).committed).toBe(false);
+    expect(rowCount()).toBe(2);
+    const done = await (await post("/run", { sql, commit: true })).json();
+    expect(done.committed).toBe(true);
+    expect(rowCount()).toBe(3);
+    const audit = new Database(join(dir, ".workbench", "h.sqlite.sqlite"), { readonly: true });
+    const rows = audit.query("SELECT sql, committed, snapshot FROM audit ORDER BY id").all();
+    audit.close();
+    expect(rows).toEqual([
+      { sql, committed: 0, snapshot: null },
+      { sql, committed: 1, snapshot: done.snapshot },
+    ]);
+  });
+
+  it("never writes when started read-only", async () => {
+    const ro = start({ write: false });
+    try {
+      const res = await fetch(`http://127.0.0.1:${ro.port}/api/run`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sql: "WITH x AS (SELECT 1) DELETE FROM t", commit: true }),
+      });
+      expect(res.status).toBe(403);
+      expect(rowCount()).toBe(3);
+    } finally { ro.stop(true); }
+  });
+
+  // Last: it leaves the server on the other database.
+  it("won't commit against a database switched from another window", async () => {
+    expect((await post("/connect", { name: "other.sqlite" })).status).toBe(200);
+    const res = await post("/run", { sql: "DELETE FROM t", commit: true, db: path });
+    expect(res.status).toBe(409);
+    expect((await (await post("/run", { sql: "SELECT count(*) FROM t" })).json()).rows).toEqual([[2]]);
+  });
+});

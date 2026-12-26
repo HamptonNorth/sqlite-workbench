@@ -27,6 +27,11 @@ Options:
   --persist-tabs       keep open tabs and their SQL across browser restarts, in
                        the sidecar (default: tabs live in sessionStorage and are
                        discarded when the browser tab closes)
+  --query-timeout <s>  stop a read query after this many seconds (default: 30;
+                       0 = no limit). Writes are never stopped part-way
+  --allow-host <name>  also accept requests addressed to this hostname, e.g.
+                       behind a reverse proxy (repeatable; localhost and IP
+                       addresses always work)
   -v, --version        show version and exit
   -h, --help           show this help
 
@@ -54,6 +59,8 @@ try {
       "set-wal": { type: "boolean", default: false },
       "snippets-in-db": { type: "boolean", default: false },
       "persist-tabs": { type: "boolean", default: false },
+      "query-timeout": { type: "string" },
+      "allow-host": { type: "string", multiple: true, default: [] },
       version: { type: "boolean", short: "v", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -96,6 +103,8 @@ try {
 
 const port = values.port ? Number(values.port) : 9999;
 if (!Number.isInteger(port) || port < 1 || port > 65535) die(`error: invalid --port: ${values.port}`);
+const queryTimeout = values["query-timeout"] === undefined ? 30 : Number(values["query-timeout"]);
+if (!(queryTimeout >= 0 && queryTimeout <= 86400)) die(`error: invalid --query-timeout: ${values["query-timeout"]}`);
 const host = values.host || "127.0.0.1";
 const base = values.base || "/api";
 // Databases the UI may switch to. Default: the folder of the DB we opened (which
@@ -130,7 +139,7 @@ try {
 const sqlite = connection.sqlite; // for the banner below
 
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"] });
+  persistTabs: values["persist-tabs"], queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"] });
 
 // ---- friendly startup banner ----
 let tableCount = null;

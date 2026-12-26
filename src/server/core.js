@@ -5,8 +5,10 @@
 //
 // SAFETY MODEL - read src/server/sqlite.js first. The permission boundary is the
 // CONNECTION, not the classification below. A read statement runs on the
-// readonly handle, so SQLite rejects any write that slips past the sniffer. The
-// sniffer here is UX only: a friendly error + choosing read-vs-write intent.
+// readonly handle, so SQLite rejects any write that slips past it. Classifying
+// is UX only: a friendly error + choosing read-vs-write intent.
+
+import { encodeValue, isCutBlob, formatRow } from "../shared/values.js";
 
 // Hard cap so a runaway query can't flood the browser.
 export const MAX_ROWS = 1000;
@@ -24,11 +26,33 @@ export function stripLeading(sql) {
   }
 }
 
-const READ_STARTERS =
-  /^(select|with|explain|pragma\s+table_info|pragma\s+index_list|pragma\s+index_info|pragma\s+foreign_key_list)\b/i;
+// Pragmas that take an argument but only report.
+const REPORT_PRAGMAS = new Set([
+  "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo",
+  "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+]);
 
-export function looksReadOnly(sql) {
-  return READ_STARTERS.test(stripLeading(sql));
+// SQLite calls some setters read-only because they don't touch the file - e.g.
+// `PRAGMA locking_mode = EXCLUSIVE`, which can lock the host app out. So a
+// pragma is a read only if it's a known report, or a bare `PRAGMA name`.
+function pragmaIsRead(sql) {
+  const text = stripLeading(sql);
+  if (!/^pragma\b/i.test(text)) return true;
+  const m = /^pragma\s+(?:\w+\s*\.\s*)?(\w+)\s*([\s\S]*)$/i.exec(text);
+  if (!m) return false;
+  const name = m[1].toLowerCase();
+  return REPORT_PRAGMAS.has(name) || (name !== "optimize" && /^;?\s*$/.test(m[2]));
+}
+
+/**
+ * Does this statement only read? SQLite's own answer, from compiling it, so
+ * `WITH ... UPDATE` is a write and `VALUES (1)` a read. BEGIN and ATTACH count as
+ * "readonly" to SQLite but return no rows, hence the `reader` check.
+ * Throws if the SQL doesn't compile.
+ */
+export function isRead(sqlite, sql) {
+  const { readonly, reader } = sqlite.inspect(String(sql ?? ""));
+  return readonly && reader && pragmaIsRead(sql);
 }
 
 // One statement per run. Trailing semicolon is fine; a second statement is not.
@@ -68,13 +92,15 @@ export function handleTables(sqlite) {
 // suggest `p.<column>`, not the full schema (that's /schema/:table).
 export function handleColumns(sqlite) {
   const ro = sqlite.readonlyDb();
-  // pragma_table_info as a table-valued function - one round trip instead of a
+  // table_xinfo rather than table_info, which leaves out generated columns
+  // (hidden = 1 is a virtual table's internal column; those stay out).
+  // pragma_table_xinfo as a table-valued function - one round trip instead of a
   // PRAGMA per table. A view whose source table is missing simply yields no rows.
   const rows = ro
     .query(`
       SELECT m.name AS tbl, p.name AS col
-      FROM sqlite_master m JOIN pragma_table_info(m.name) p
-      WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%'
+      FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p
+      WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden <> 1
       ORDER BY m.name, p.cid
     `)
     .all();
@@ -97,7 +123,9 @@ export function handleSchema(sqlite, name) {
     .get({ $n: name });
   if (!meta) return { status: 404, body: { error: "not found" } };
   const q = name.replace(/"/g, '""');
-  const columns = ro.query(`PRAGMA table_info("${q}")`).all();
+  const columns = ro.query(`PRAGMA table_xinfo("${q}")`).all()
+    .filter((c) => c.hidden !== 1)
+    .map(({ hidden, ...c }) => ({ ...c, generated: hidden === 2 || hidden === 3 }));
   const indexes = ro.query(`PRAGMA index_list("${q}")`).all();
   const foreignKeys = ro.query(`PRAGMA foreign_key_list("${q}")`).all();
   return {
@@ -111,12 +139,77 @@ export function handleCheck(sqlite, sql) {
   const multi = rejectMultiple(sql);
   if (multi) return { status: 200, body: { ok: false, error: multi } };
   try {
-    // Preparing compiles + validates without running. Done on the readonly
-    // handle so even preparing can't have a side effect.
-    sqlite.readonlyDb().query(String(sql ?? "")).finalize();
-    return { status: 200, body: { ok: true, readOnly: looksReadOnly(sql) } };
+    return { status: 200, body: { ok: true, readOnly: isRead(sqlite, sql) } };
   } catch (e) {
     return { status: 200, body: { ok: false, error: e.message } };
+  }
+}
+
+// ---- reading rows ----------------------------------------------------------
+// Rows come back as ARRAYS in column order. As objects, `SELECT a.id, b.id`
+// would keep only one of the two ids.
+function openRows(db, sql) {
+  const stmt = db.prepare(sql);
+  stmt.safeIntegers(true);   // exact integers; encodeValue makes them JSON-safe
+  const columns = stmt.columnNames;
+  // iterate() streams but yields objects, so it's only safe when names are
+  // unique. Otherwise values(), which holds the whole result in memory.
+  const unique = new Set(columns).size === columns.length;
+  const rows = unique
+    ? stmt.iterate()
+    : stmt.values();
+  return { stmt, columns, rows, toArray: unique ? (r) => columns.map((c) => r[c]) : (r) => r };
+}
+
+// Keep the first MAX_ROWS rows, count the rest.
+function collectRows(db, sql) {
+  const { stmt, columns, rows, toArray } = openRows(db, sql);
+  try {
+    const kept = [];
+    let rowCount = 0, blobsCut = false;
+    for (const r of rows) {
+      if (rowCount++ >= MAX_ROWS) continue;
+      const row = toArray(r).map((v) => encodeValue(v));
+      blobsCut ||= row.some(isCutBlob);
+      kept.push(row);
+    }
+    return { columns, rows: kept, rowCount, capped: rowCount > MAX_ROWS, maxRows: MAX_ROWS, blobsCut };
+  } finally {
+    stmt.finalize();
+  }
+}
+
+/** A read, always on the readonly connection - which refuses anything else. */
+export function runRead(sqlite, sql) {
+  const started = Date.now();
+  try {
+    const result = collectRows(sqlite.readonlyDb(), sql);
+    return { status: 200, body: { mode: "read", ...result, ms: Date.now() - started } };
+  } catch (e) {
+    return { status: 400, body: { error: e.message } };
+  }
+}
+
+// ---- POST /export ----  the whole result, past MAX_ROWS, blobs in full.
+export function handleExport(sqlite, { sql, format } = {}) {
+  const kind = format === "csv" ? "csv" : "txt";
+  const text = String(sql ?? "").trim();
+  const multi = rejectMultiple(text);
+  if (multi) return { status: 400, body: { error: multi } };
+  try {
+    if (!isRead(sqlite, text)) return { status: 400, body: { error: "Only a query's results can be exported." } };
+    const { stmt, columns, rows, toArray } = openRows(sqlite.readonlyDb(), text);
+    try {
+      const lines = [formatRow(columns, kind)];
+      for (const r of rows) {
+        lines.push(formatRow(toArray(r).map((v) => encodeValue(v, { fullBlobs: true })), kind));
+      }
+      return { status: 200, body: { text: lines.join("\n"), rowCount: lines.length - 1 } };
+    } finally {
+      stmt.finalize();
+    }
+  } catch (e) {
+    return { status: 400, body: { error: e.message } };
   }
 }
 
@@ -135,29 +228,10 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
 
   const started = Date.now();
 
-  // ---- read path: readonly connection, SQLite enforces it ----
-  // A statement crafted to LOOK read-only (leading CTE) also lands here, and the
-  // readonly handle refuses it - that rejection IS the product.
-  if (looksReadOnly(text)) {
-    try {
-      const rows = sqlite.readonlyDb().query(text).all();
-      const capped = rows.length > MAX_ROWS;
-      return {
-        status: 200,
-        body: {
-          mode: "read",
-          columns: rows.length ? Object.keys(rows[0]) : [],
-          rows: capped ? rows.slice(0, MAX_ROWS) : rows,
-          rowCount: rows.length,
-          capped,
-          maxRows: MAX_ROWS,
-          ms: Date.now() - started,
-        },
-      };
-    } catch (e) {
-      return { status: 400, body: { error: e.message } };
-    }
-  }
+  let read;
+  try { read = isRead(sqlite, text); }
+  catch (e) { return { status: 400, body: { error: e.message } }; }
+  if (read) return runRead(sqlite, text);
 
   // ---- write path ----
   if (!canWrite) {
@@ -198,13 +272,25 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
   }
   const snapName = snapshot ? snapshot.split("/").pop() : null;
 
+  const returnsRows = sqlite.inspect(text).reader;   // RETURNING, or a pragma
+
   // Always inside a transaction, ROLLED BACK unless commit:true - so a mistyped
   // UPDATE reports what it would change and changes nothing.
   try {
     db.exec("BEGIN IMMEDIATE");
-    let changes = 0;
+    // `changes` is only what the statement itself touched; total_changes() also
+    // counts rows changed by triggers and ON DELETE CASCADE. Someone deciding
+    // whether to commit needs to hear about both.
+    const count = () => db.query("SELECT total_changes() AS total, changes() AS own").get();
+    let changes = 0, sideChanges = 0, returned = null;
     try {
-      changes = db.run(text).changes ?? 0;
+      const before = count().total;
+      if (returnsRows) returned = collectRows(db, text);
+      else db.run(text);
+      const after = count();
+      const total = after.total - before;
+      changes = total > 0 ? after.own : 0;   // DDL leaves changes() at its old value
+      sideChanges = total - changes;
       db.exec(commit ? "COMMIT" : "ROLLBACK");
     } catch (inner) {
       try { db.exec("ROLLBACK"); } catch { /* already unwound */ }
@@ -216,17 +302,20 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
     try { onExecute?.({ who, sql: text, rowsAffected: changes, committed: commit, snapshot: snapName }); }
     catch { /* audit is best-effort */ }
 
+    const side = sideChanges > 0 ? `, plus ${sideChanges} via triggers or cascades` : "";
     return {
       status: 200,
       body: {
         mode: "write",
         committed: commit,
         rowsAffected: changes,
+        sideChanges,
+        ...(returned ?? {}),
         snapshot: snapName,
         ms: Date.now() - started,
         message: commit
-          ? `Committed. ${changes} row(s) changed. Snapshot taken beforehand: ${snapName}`
-          : `Rolled back — nothing saved. ${changes} row(s) would change. Re-run with Commit to apply.`,
+          ? `Committed. ${changes} row(s) changed${side}. Snapshot taken beforehand: ${snapName}`
+          : `Rolled back — nothing saved. ${changes} row(s) would change${side}. Re-run with Commit to apply.`,
       },
     };
   } catch (e) {

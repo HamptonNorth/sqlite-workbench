@@ -39,3 +39,78 @@ test("the client module evaluates and registers <sqlite-workbench>", async () =>
 
   expect(customElements.get("sqlite-workbench")).toBeDefined();
 });
+
+// ---- behaviour, with the server faked at fetch ------------------------------
+async function mount() {
+  const sent = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const path = String(url).replace("/api", "");
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    if (path === "/run") sent.push(body);
+    const reply = {
+      "/capabilities": { canWrite: true, database: { path: "/x/app.db" } },
+      "/run": { mode: "write", committed: !!body?.commit, rowsAffected: 1, message: "preview" },
+    }[path] ?? {};
+    return { ok: true, status: 200, json: async () => reply };
+  };
+  sessionStorage.clear();
+  const el = document.createElement("sqlite-workbench");
+  document.body.appendChild(el);
+  const settle = async () => { await Bun.sleep(5); await el.updateComplete; };
+  await settle();
+  const $ = (sel) => el.shadowRoot.querySelector(sel);
+  const type = async (sql) => {
+    $("textarea.sql").value = sql;
+    $("textarea.sql").dispatchEvent(new window.Event("input"));
+    await settle();
+  };
+  const ctrlEnter = async () => {
+    $("textarea.sql").dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }));
+    await settle();
+  };
+  return { el, sent, settle, $, type, ctrlEnter };
+}
+
+test("Ctrl+Enter runs a preview, and never commits", async () => {
+  const { sent, $, type, ctrlEnter } = await mount();
+  await ctrlEnter();
+  expect(sent).toEqual([]);                       // nothing to run
+  await type("DELETE FROM t WHERE id = 1");
+  await ctrlEnter();
+  await ctrlEnter();                              // even with a preview waiting
+  expect(sent.map((s) => s.commit)).toEqual([false, false]);
+  expect($(".btn.commit")).not.toBeNull();
+});
+
+test("only the SQL that was previewed can be committed", async () => {
+  const { sent, settle, $, type, ctrlEnter } = await mount();
+  await type("DELETE FROM t WHERE id = 1");
+  await ctrlEnter();
+  const button = $(".btn.commit");
+
+  await type("DELETE FROM t");
+  expect($(".btn.commit")).toBeNull();
+  button.click();                                 // a click already on its way
+  await settle();
+  expect(sent.length).toBe(1);
+
+  await type("DELETE FROM t WHERE id = 1");       // back to what was previewed
+  $(".btn.commit").click();
+  await settle();
+  expect(sent[1]).toEqual({ sql: "DELETE FROM t WHERE id = 1", commit: true, db: "/x/app.db" });
+  expect($(".btn.commit")).toBeNull();
+});
+
+test("closing the previewed tab takes its commit button with it", async () => {
+  const { el, settle, $, type, ctrlEnter } = await mount();
+  await type("SELECT 1");
+  $(".addtab").click();
+  await settle();
+  await type("DELETE FROM t");
+  await ctrlEnter();
+  expect($(".btn.commit")).not.toBeNull();
+  el._closeTab(el._active);
+  await settle();
+  expect($("textarea.sql").value).toBe("SELECT 1");
+  expect($(".btn.commit")).toBeNull();
+});

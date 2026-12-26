@@ -20,6 +20,7 @@
 import { LitElement, html, css, unsafeCSS } from "lit";
 import { guard } from "lit/directives/guard.js";
 import { createEditor } from "./editor.js";
+import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
 import { displayValue, formatTable } from "../shared/values.js";
 
 // Result cells are shown in full up to this length; only longer values are cut
@@ -128,6 +129,9 @@ class SqlWorkbench extends LitElement {
     _projectInfo: { state: true },// a remote project shown in the "how to" modal | null
     _scripts:  { state: true },   // { investigate?, edit? } cached full scripts
     _scriptOpen:{ state: true },  // { investigate?:bool, edit?:bool }
+    _catalog:  { state: true },   // tables, columns, keys, functions - see GET /catalog
+    _openTables:{ state: true },  // Set of tables whose columns are listed in the sidebar
+    _picked:   { state: true },   // [{ table, column }] ticked there, in order
     _version:  { state: true },   // server version string, for the header
   };
 
@@ -167,7 +171,9 @@ class SqlWorkbench extends LitElement {
     this._scripts = {};
     this._scriptOpen = {};
     this._version = "";
-    this._catalog = {};         // tables, functions, pragmas for autocomplete
+    this._catalog = {};
+    this._openTables = new Set();
+    this._picked = [];
     this._editor = null;        // created on first render, once there's a shadow root
     this._dbPath = undefined;   // the database this page is showing
   }
@@ -313,6 +319,8 @@ class SqlWorkbench extends LitElement {
   async _loadCatalog() {
     try { this._catalog = await this._get("/catalog"); }
     catch { this._catalog = {}; }
+    // Forget ticks on columns that are gone, after a switch or a committed change.
+    this._picked = this._picked.filter((p) => this._catalog.tables?.[p.table]?.columns.some((c) => c.name === p.column));
   }
 
   async _loadDatabases() {
@@ -353,6 +361,8 @@ class SqlWorkbench extends LitElement {
       if (this._tabs.length === 0) this._tabs = [sqlTab()];
       if (!this._tabs.some((t) => t.id === this._active)) this._active = this._tabs[0].id;
       this._result = null;
+      this._picked = [];
+      this._openTables = new Set();
       await Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
       this._notice = `Connected to ${name}.`;
     } catch (e) {
@@ -381,6 +391,71 @@ class SqlWorkbench extends LitElement {
     this._tabs = [...this._tabs, t];
     this._active = t.id;
     this._result = null;
+  }
+
+  // ---- picking columns ---------------------------------------------------------
+  _toggleTable(name) {
+    const open = new Set(this._openTables);
+    if (!open.delete(name)) open.add(name);
+    this._openTables = open;
+  }
+  _isPicked(table, column) { return this._picked.some((p) => p.table === table && p.column === column); }
+  _pick(table, column) {
+    this._picked = this._isPicked(table, column)
+      ? this._picked.filter((p) => !(p.table === table && p.column === column))
+      : [...this._picked, { table, column }];
+  }
+  _pickAll(table, on) {
+    const others = this._picked.filter((p) => p.table !== table);
+    this._picked = on ? [...others, ...this._catalog.tables[table].columns.map((c) => ({ table, column: c.name }))] : others;
+  }
+
+  _insertPicked() {
+    const { sql, caret } = this._editor;
+    this._editor.insert(columnList(this._picked, { sql, caret, catalog: this._catalog }));
+    this._picked = [];
+  }
+  // Generated statements open in a tab of their own, never over your query.
+  _generate(write) {
+    const t = sqlTab(write(this._picked, this._catalog, { limit: BROWSE_LIMIT }));
+    this._tabs = [...this._tabs, t];
+    this._active = t.id;
+    this._result = null;
+    this._picked = [];
+    this.updateComplete.then(() => this._editor.focus());   // ready to fill in or run
+  }
+
+  _renderColumns(table) {
+    const columns = this._catalog.tables?.[table]?.columns ?? [];
+    const all = columns.length > 0 && columns.every((c) => this._isPicked(table, c.name));
+    return html`
+      <ul class="cols">
+        <li><label><input type="checkbox" .checked=${all} @change=${(e) => this._pickAll(table, e.target.checked)}>
+          <span class="muted">all columns</span></label></li>
+        ${columns.map((c) => html`
+          <li><label title=${[c.name, c.type, c.pk && "primary key", c.fk && `→ ${c.fk.table}.${c.fk.column}`, c.generated && "generated"].filter(Boolean).join(" · ")}>
+            <input type="checkbox" .checked=${this._isPicked(table, c.name)} @change=${() => this._pick(table, c.name)}>
+            <span class="colname">${c.name}</span>
+            <span class="coltype">${c.pk ? "PK " : ""}${c.fk ? "FK " : ""}${c.type.toLowerCase()}</span></label></li>`)}
+      </ul>`;
+  }
+
+  _renderPicked() {
+    const n = this._picked.length;
+    if (!n) return "";
+    const writable = this._canWrite && canWriteTo(this._picked, this._catalog);
+    return html`
+      <div class="picked">
+        <span class="muted">${n} column${n === 1 ? "" : "s"}</span>
+        <button ?disabled=${!this._isSql} title="Insert the names at the caret, in the order ticked"
+          @click=${() => this._insertPicked()}>Insert</button>
+        <button title="New tab with a SELECT, joining the tables by foreign key"
+          @click=${() => this._generate(generateSelect)}>SELECT</button>
+        ${writable ? html`
+          <button title="New tab with an INSERT to fill in" @click=${() => this._generate(generateInsert)}>INSERT</button>
+          <button title="New tab with an UPDATE to fill in" @click=${() => this._generate(generateUpdate)}>UPDATE</button>` : ""}
+        <button class="clear" title="Untick all" @click=${() => { this._picked = []; }}>✕</button>
+      </div>`;
   }
 
   // ---- tabs -----------------------------------------------------------------
@@ -583,6 +658,8 @@ class SqlWorkbench extends LitElement {
             <ul>
               ${this._tables.map((t) => html`
                 <li>
+                  <button class="twist" title="List columns" aria-expanded=${this._openTables.has(t.name)}
+                    @click=${() => this._toggleTable(t.name)}>${this._openTables.has(t.name) ? "▾" : "▸"}</button>
                   <button class="name" title="Show schema" @click=${() => this._openSchema(t.name)}>${t.name}</button>
                   <span class="rowend">
                     <span class="count">${t.rows ?? "—"}</span>
@@ -590,6 +667,7 @@ class SqlWorkbench extends LitElement {
                       @click=${() => this._selectFrom(t.name)}>↳</button>
                   </span>
                 </li>
+                ${this._openTables.has(t.name) ? this._renderColumns(t.name) : ""}
               `)}
             </ul>
 
@@ -607,6 +685,7 @@ class SqlWorkbench extends LitElement {
                   `)}
                 </ul>
               `}
+            ${this._renderPicked()}
           </aside>
 
           <div class="editor">
@@ -1013,6 +1092,21 @@ On: long values wrap over several lines instead.">
     .side .name { background: none; border: 0; color: var(--slate); padding: 0; text-align: left;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .side .name:hover { text-decoration: underline; }
+    .side .name { flex: 1; }
+    .twist { border: 0; background: none; padding: 0 2px; width: 16px; font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .twist:hover { color: var(--ink); }
+    .side ul.cols { margin: 0 0 4px 18px; font-size: 12px; }
+    .cols label { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; cursor: pointer; }
+    .cols input { margin: 0; flex-shrink: 0; }
+    .colname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .coltype { font-size: 10px; color: #9ca3af; white-space: nowrap; }
+    .picked { position: sticky; bottom: -8px; margin: 8px -8px -8px; padding: 6px 8px; background: #fff;
+      border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+    .picked button { font-size: 11px; padding: 2px 7px; border: 1px solid var(--border-strong); border-radius: 5px; background: #fff; }
+    .picked button:hover:not(:disabled) { background: #f3f4f6; }
+    .picked button:disabled { opacity: .4; cursor: default; }
+    .picked .clear { border: 0; color: var(--muted); margin-left: auto; }
     .rowend { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
     .count { font-size: 10px; color: #9ca3af; font-variant-numeric: tabular-nums; }
     .browse { font-size: 11px; line-height: 1; border: 0; border-radius: 4px; padding: 4px 6px;

@@ -91,30 +91,50 @@ export function handleCatalog(sqlite) {
   // table_xinfo rather than table_info, which leaves out generated columns
   // (hidden = 1 is a virtual table's internal column; those stay out).
   const columns = ro.query(`
-    SELECT m.name AS tbl, m.type AS kind, p.name, p.type, p.pk
+    SELECT m.name AS tbl, m.type AS kind, p.name, p.type, p.pk, p.hidden
     FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p
     WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden <> 1
     ORDER BY m.name, p.cid
   `).all();
   const keys = ro.query(`
-    SELECT m.name AS tbl, f."from" AS col, f."table" AS ref, f."to" AS refCol
+    SELECT m.name AS tbl, f.id, f."from" AS col, f."table" AS ref, f."to" AS refCol
     FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
     WHERE m.type = 'table'
+    ORDER BY m.name, f.id, f.seq
   `).all();
 
   // Keep the same visibility rules as the sidebar, so autocomplete never offers
   // a table the user can't see listed.
   const visible = new Set(sqlite.listTables().map((t) => t.name));
-  const tables = {};
-  for (const { tbl, kind, name, type, pk } of columns) {
+  const tables = {}, primary = {};
+  for (const { tbl, kind, name, type, pk, hidden } of columns) {
     if (!visible.has(tbl)) continue;
     const col = { name, type };
-    if (pk) col.pk = true;
+    if (pk) { col.pk = true; (primary[tbl.toLowerCase()] ??= [])[pk - 1] = name; }
+    if (hidden) col.generated = true;   // SQLite computes it; can't be written
     (tables[tbl] ??= { type: kind, columns: [] }).columns.push(col);
   }
-  for (const { tbl, col, ref, refCol } of keys) {
-    const c = tables[tbl]?.columns.find((x) => x.name.toLowerCase() === col.toLowerCase());
-    if (c) c.fk = { table: ref, column: refCol };   // column is null when it means "the primary key"
+
+  // Foreign keys, whole: a key can span several columns. One declared without
+  // target columns means the other table's primary key.
+  const grouped = new Map();
+  for (const k of keys) {
+    const id = `${k.id}:${k.tbl}`;
+    if (!grouped.has(id)) grouped.set(id, { tbl: k.tbl, table: k.ref, from: [], to: [] });
+    const g = grouped.get(id);
+    g.from.push(k.col);
+    g.to.push(k.refCol ?? primary[k.ref.toLowerCase()]?.[g.from.length - 1]);
+  }
+  for (const { tbl, ...key } of grouped.values()) {
+    // Skip a key to a table or column that isn't there; SQLite allows declaring one.
+    const target = Object.entries(tables).find(([n]) => n.toLowerCase() === key.table.toLowerCase())?.[1];
+    const has = (name) => target?.columns.some((c) => c.name.toLowerCase() === name?.toLowerCase());
+    if (!tables[tbl] || !key.to.every(has)) continue;
+    (tables[tbl].foreignKeys ??= []).push(key);
+    key.from.forEach((name, i) => {
+      const c = tables[tbl].columns.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (c) c.fk = { table: key.table, column: key.to[i] };
+    });
   }
 
   const functions = ro.query(`

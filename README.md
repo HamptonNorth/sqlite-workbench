@@ -111,6 +111,13 @@ Options:
   finds `product_group_id` from `pgid`; ambiguous columns are qualified and awkward
   names quoted for you. Functions and pragmas come from the running SQLite.
   `Ctrl+Space` asks explicitly, `Enter`/`Tab` accept, `Esc` dismisses.
+- **Joins from foreign keys**: after `JOIN`, autocomplete offers the related tables
+  with the `ON` condition written; after `ON`, just the condition.
+- **Several columns at once**: where a column list can go, tick columns in the
+  popup with `Space` (`Ctrl+Space` if you've typed a filter, `Ctrl+A` for all) and
+  `Enter` inserts them in that order. `Tab` straight after `*` or `p.*` writes out
+  its columns. Or expand a table in the sidebar and tick columns there, to insert
+  them or to generate a `SELECT` (related tables joined), `INSERT` or `UPDATE`.
 - Results grid: both-axis scroll, single-line rows, long cells truncated with a
   click-for-full-value modal, zebra striping. CSV / text export covers the whole
   result, past the grid's 1,000-row cap.
@@ -185,6 +192,11 @@ src/client/
   editor.js           # the CodeMirror SQL editor
   complete.js         # what autocomplete offers, and in what order
   scope.js            # which tables and aliases the caret can see
+  picker.js           # ticking several columns in the autocomplete popup
+  relations.js        # joins, from the catalog's foreign keys
+  expand.js           # `*` written out as its columns
+  generate.js         # SQL from columns ticked in the sidebar
+  names.js            # quoting names, making up aliases
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests

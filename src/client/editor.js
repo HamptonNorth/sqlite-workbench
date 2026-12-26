@@ -16,6 +16,8 @@ import {
 import { SQLite } from "@codemirror/lang-sql";
 import { tags } from "@lezer/highlight";
 import { completionsFor } from "./complete.js";
+import { expandStar } from "./expand.js";
+import { columnPicker } from "./picker.js";
 
 const highlight = HighlightStyle.define([
   { tag: tags.keyword, color: "#4338ca", fontWeight: "600" },
@@ -45,6 +47,13 @@ const theme = EditorView.theme({
   ".cm-completionLabel": { flex: "1", whiteSpace: "nowrap" },
   ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "700", color: "#4f46e5" },
   "li[aria-selected] .cm-completionMatchedText": { color: "#c7d2fe" },
+  ".cm-tick": { width: "12px", height: "12px", border: "1px solid #9ca3af", borderRadius: "3px", alignSelf: "center", lineHeight: "10px", fontSize: "10px", textAlign: "center", color: "#fff" },
+  ".cm-tick.on": { backgroundColor: "#4f46e5", borderColor: "#4f46e5" },
+  ".cm-tick.on::after": { content: "'✓'" },
+  ".cm-pickable::after": {
+    content: "'Space tick · Ctrl+A all · Enter insert'", display: "block", padding: "3px 10px", borderTop: "1px solid #e5e7eb",
+    color: "#6b7280", fontSize: "10px", fontFamily: "ui-sans-serif, system-ui, sans-serif",
+  },
   ".cm-completionDetail": { fontFamily: "ui-sans-serif, system-ui, sans-serif", fontStyle: "normal", fontSize: "10px", opacity: ".6", marginLeft: "0" },
   ".cm-panels": { backgroundColor: "#f9fafb", color: "#1f2937" },
 });
@@ -64,6 +73,15 @@ const applyItem = (item) => (view, completion, from, to) => {
   if (item.noArgs) view.dispatch({ selection: { anchor: view.state.selection.main.head + 1 } });
 };
 
+// Tab straight after a `*` writes out the columns it stands for.
+const expandStarAtCaret = (catalog) => (view) => {
+  const { main } = view.state.selection;
+  const change = main.empty && expandStar({ sql: view.state.doc.toString(), caret: main.head, catalog: catalog() });
+  if (!change) return false;
+  view.dispatch({ changes: change, selection: { anchor: change.from + change.insert.length }, userEvent: "input.expand" });
+  return true;
+};
+
 /**
  * @param {object} o
  * @param {ShadowRoot|Document} o.root  where the editor is mounted (for its styles)
@@ -72,29 +90,35 @@ const applyItem = (item) => (view, completion, from, to) => {
  * @param {() => void} o.onRun          Ctrl+Enter
  */
 export function createEditor({ root, catalog, onChange, onRun }) {
+  const picker = columnPicker();
   const source = (ctx) => {
-    const r = completionsFor({ sql: ctx.state.doc.toString(), caret: ctx.pos, catalog: catalog(), force: ctx.explicit });
+    const r = completionsFor({
+      sql: ctx.state.doc.toString(), caret: ctx.pos, catalog: catalog(), force: ctx.explicit || picker.ticking,
+    });
+    picker.offer(r);
     if (!r) return null;
     return {
       from: r.from,
       to: r.to,
       filter: false,   // already matched and ranked
-      options: r.items.map((item) => ({ label: item.label, detail: item.detail, apply: applyItem(item), ranges: item.ranges })),
+      options: r.items.map((item) => ({ label: item.label, detail: item.detail, apply: applyItem(item), ranges: item.ranges, item })),
       getMatch: (completion) => completion.ranges,
     };
   };
 
   const extensions = [
+    picker.extension,
     keymap.of([
       { key: "Mod-Enter", run: (v) => { closeCompletion(v); onRun(); return true; } },
       { key: "Tab", run: acceptCompletion },
+      { key: "Tab", run: expandStarAtCaret(catalog) },
       ...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
     ]),
     lineNumbers(), highlightActiveLine(), highlightSpecialChars(), history(), drawSelection(), dropCursor(),
     EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(),
     indentOnInput(), bracketMatching(), closeBrackets(), search({ top: true }), highlightSelectionMatches(),
     SQLite.extension, syntaxHighlighting(highlight),
-    autocompletion({ override: [source], icons: false }),
+    autocompletion({ override: [source], icons: false, tooltipClass: picker.tooltipClass, addToOptions: [picker.tickBox] }),
     EditorView.lineWrapping,
     placeholder("One statement per run, e.g.  SELECT * FROM users LIMIT 20;"),
     EditorView.contentAttributes.of({ "aria-label": "SQL editor", spellcheck: "false" }),
@@ -111,6 +135,7 @@ export function createEditor({ root, catalog, onChange, onRun }) {
     view,
     dom: view.dom,
     get sql() { return view.state.doc.toString(); },
+    get caret() { return view.state.selection.main.head; },
     focus() { view.focus(); },
 
     /** Show a tab. Restores its caret and undo history if its text is unchanged. */
@@ -124,6 +149,12 @@ export function createEditor({ root, catalog, onChange, onRun }) {
 
     /** Drop the saved state of tabs that no longer exist. */
     keepOnly(ids) { for (const id of saved.keys()) if (!ids.has(id)) saved.delete(id); },
+
+    /** Insert at the caret, replacing any selection. */
+    insert(text) {
+      view.dispatch(view.state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
+      view.focus();
+    },
 
     /** Replace the whole text as one undoable edit. */
     replace(sql) {

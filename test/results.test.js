@@ -59,7 +59,8 @@ describe("the autocomplete catalog", () => {
       { name: "id", type: "INTEGER", pk: true },
       { name: "a_id", type: "INTEGER", fk: { table: "a", column: "id" } },
       { name: "name", type: "TEXT" },
-    ] });
+    ], foreignKeys: [{ table: "a", from: ["a_id"], to: ["id"] }] });
+    expect(tables.a.columns.at(-1)).toEqual({ name: "up", type: "TEXT", generated: true });
     const fn = Object.fromEntries(functions.map((f) => [f.name, f]));
     expect(fn.count.kind).toBe("aggregate");
     expect(fn.row_number).toEqual({ name: "row_number", kind: "window function", noArgs: true });

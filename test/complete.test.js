@@ -2,7 +2,8 @@
 // Pure logic, so these run without a DOM.
 
 import { describe, it, expect } from "bun:test";
-import { completionsFor, match, quoteIdent, suggestAlias } from "../src/client/complete.js";
+import { completionsFor, match } from "../src/client/complete.js";
+import { quoteIdent, suggestAlias } from "../src/client/names.js";
 
 const cols = (...names) => names.map((name) => ({ name, type: "TEXT" }));
 const catalog = {

@@ -57,10 +57,12 @@ function splitOn(items, test) {
 
 // ---- sources -----------------------------------------------------------------
 // A source is one entry of a FROM list:
-//   { name, alias, columns, kind }   columns: [{ name, type?, pk?, fk? }]
+//   { name, alias, columns, kind, start }   columns: [{ name, type?, pk?, fk? }]
+// `partial` marks one whose columns aren't all known by name; `using` lists the
+// columns a USING clause (or `natural` join) merges with the tables before it.
 function resolveTable(name, ctes, catalog) {
   const cte = ctes.findLast((c) => same(c.name, name));
-  if (cte) return { name: cte.name, columns: cte.columns, kind: "cte" };
+  if (cte) return { name: cte.name, columns: cte.columns, partial: cte.partial, kind: "cte" };
   for (const [table, t] of Object.entries(catalog.tables ?? {})) {
     if (same(table, name)) return { name: table, columns: t.columns, kind: t.type ?? "table" };
   }
@@ -74,12 +76,12 @@ function readSource(items, i, ctes, catalog) {
     i++;
     // `(a JOIN b ON ...)` contributes a and b themselves; only a query is new.
     if (!isQuery(first)) return { next: i, sources: readFromList(first.items, 0, ctes, catalog) };
-    source = { name: null, columns: queryColumns(first.items, ctes, catalog), kind: "subquery" };
+    source = { name: null, ...queryColumns(first.items, ctes, catalog), kind: "subquery" };
   } else if (isName(first) && !(first.type === "word" && NOT_ALIAS.has(first.text.toUpperCase()))) {
     i++;
     let name = nameOf(first);
     if (isPunct(items[i], ".") && isName(items[i + 1])) { name = nameOf(items[i + 1]); i += 2; }   // main.t
-    source = resolveTable(name, ctes, catalog) ?? { name, columns: [], kind: "unknown" };
+    source = resolveTable(name, ctes, catalog) ?? { name, columns: [], partial: true, kind: "unknown" };
     if (items[i]?.type === "group" && catalog.tableFunctions?.[name.toLowerCase()]) {
       source = { name, columns: catalog.tableFunctions[name.toLowerCase()].map((c) => ({ name: c })), kind: "function" };
       i++;
@@ -92,21 +94,29 @@ function readSource(items, i, ctes, catalog) {
   else if (items[i]?.type === "ident" || (items[i]?.type === "word" && !NOT_ALIAS.has(items[i].text.toUpperCase()))) {
     alias = nameOf(items[i++]);
   }
-  return { next: i, sources: source.name || alias ? [{ ...source, alias }] : [] };
+  return { next: i, sources: [{ ...source, alias, start: first.start }] };
 }
 
 // Everything named from items[i] on: `a, b JOIN c ON ...`, to the end of FROM.
 function readFromList(items, i, ctes, catalog) {
   const out = [];
-  let expecting = true;
+  let expecting = true, natural = false;
   while (i < items.length) {
     const it = items[i];
     if (isWord(it, "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "WINDOW", "SET", "RETURNING", "SELECT")) break;
     if (isPunct(it, ",") || isWord(it, "JOIN")) { expecting = true; i++; continue; }
-    if (!expecting) { i++; continue; }
+    if (!expecting) {
+      if (isWord(it, "NATURAL")) natural = true;
+      if (isWord(it, "USING") && items[i + 1]?.type === "group" && out.length) {
+        out.at(-1).using = items[i + 1].items.filter(isName).map(nameOf);
+      }
+      i++;
+      continue;
+    }
     const r = readSource(items, i, ctes, catalog);
+    if (natural && r.sources[0]) r.sources[0].natural = true;
     out.push(...r.sources);
-    expecting = false;
+    expecting = natural = false;
     i = r.next;
   }
   return out;
@@ -155,7 +165,10 @@ function readCtes(items, outer, catalog) {
     while (isWord(items[i], "NOT", "MATERIALIZED")) i++;
     if (items[i]?.type !== "group") break;
     const inner = queryColumns(items[i].items, ctes, catalog);
-    ctes.push({ name, columns: names ? names.map((n, k) => ({ ...inner[k], name: n })) : inner, body: items[i] });
+    ctes.push({
+      name, body: items[i],
+      ...(names ? { columns: names.map((n, k) => ({ ...inner.all[k], name: n })) } : inner),
+    });
     i++;
     if (!isPunct(items[i], ",")) break;
     i++;
@@ -164,18 +177,25 @@ function readCtes(items, outer, catalog) {
 }
 
 // ---- output columns of a query ----------------------------------------------
+// Unnamed results (`SELECT count(*)`) have a null name in `all`, and make the
+// list partial: `*` can't be written out from it.
+const outputColumns = (all) => ({ all, columns: all.filter((c) => c.name), partial: all.some((c) => !c.name) });
+
 function queryColumns(items, outer, catalog) {
   const { ctes, rest } = readCtes(items, outer, catalog);
   // A compound's column names come from its first SELECT.
   const core = splitOn(items.slice(rest), (t) => isWord(t, ...COMPOUND))[0];
   if (isWord(core[0], "VALUES")) {
     const width = core[1]?.type === "group" ? splitOn(core[1].items, (t) => isPunct(t, ",")).length : 0;
-    return Array.from({ length: width }, (_, i) => ({ name: `column${i + 1}` }));
+    return outputColumns(Array.from({ length: width }, (_, i) => ({ name: `column${i + 1}` })));
   }
-  return selectList(core, coreSources(core, ctes, catalog)).filter((c) => c.name);
+  return outputColumns(selectList(core, coreSources(core, ctes, catalog)));
 }
 
-// The named outputs of one SELECT, `*` expanded.
+const UNNAMED = { name: null };
+const starColumns = (s) => (s.partial ? [...s.columns, UNNAMED] : s.columns);
+
+// The outputs of one SELECT, `*` expanded.
 function selectList(core, sources) {
   if (!isWord(core[0], "SELECT")) return [];
   let i = isWord(core[1], "DISTINCT", "ALL") ? 2 : 1;
@@ -187,13 +207,14 @@ function selectList(core, sources) {
   return splitOn(list, (t) => isPunct(t, ",")).flatMap((e) => {
     const last = e.at(-1);
     if (isPunct(last, "*")) {
-      if (e.length === 1) return sources.flatMap((s) => s.columns);
+      if (e.length === 1) return sources.flatMap(starColumns);
       const q = isPunct(e.at(-2), ".") && isName(e.at(-3)) ? findSource(nameOf(e.at(-3)), sources) : null;
-      return q ? q.columns : [];
+      return q ? starColumns(q) : [UNNAMED];
     }
-    if (!isName(last)) return [];
+    if (!last) return [];
+    if (!isName(last)) return [UNNAMED];
     const name = nameOf(last);
-    if (isWord(last, "END", "NULL")) return [];
+    if (isWord(last, "END", "NULL")) return [UNNAMED];
     const prev = e.at(-2);
     if (!prev || isPunct(prev, ".")) {
       const from = prev && isName(e.at(-3)) ? [findSource(nameOf(e.at(-3)), sources)] : sources;
@@ -201,7 +222,7 @@ function selectList(core, sources) {
       return [{ ...known, name }];
     }
     // `expr AS n` or `count(*) n`; but in `a + b` the last name is no alias.
-    return isWord(prev, "AS") || (prev.type !== "punct" && !isWord(prev, "AND", "OR", "NOT", "LIKE", "IN", "IS")) ? [{ name, alias: true }] : [];
+    return isWord(prev, "AS") || (prev.type !== "punct" && !isWord(prev, "AND", "OR", "NOT", "LIKE", "IN", "IS")) ? [{ name, alias: true }] : [UNNAMED];
   });
 }
 
@@ -296,6 +317,6 @@ export function scopeAt(sql, caret, catalog) {
   return {
     tokens, before, nested, opener, clause, sinceClause, ctes, outer, target, triggerTable,
     sources: selecting ? own.filter((s) => !s.target) : own,
-    outputs: selectList(core, own.filter((s) => !s.target)),
+    outputs: selectList(core, own.filter((s) => !s.target)).filter((c) => c.name),
   };
 }

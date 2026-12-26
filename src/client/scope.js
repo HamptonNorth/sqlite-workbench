@@ -79,9 +79,15 @@ function readSource(items, i, ctes, catalog) {
     source = { name: null, ...queryColumns(first.items, ctes, catalog), kind: "subquery" };
   } else if (isName(first) && !(first.type === "word" && NOT_ALIAS.has(first.text.toUpperCase()))) {
     i++;
-    let name = nameOf(first);
-    if (isPunct(items[i], ".") && isName(items[i + 1])) { name = nameOf(items[i + 1]); i += 2; }   // main.t
-    source = resolveTable(name, ctes, catalog) ?? { name, columns: [], partial: true, kind: "unknown" };
+    let nameToken = first, schema = null;
+    if (isPunct(items[i], ".") && isName(items[i + 1])) {   // main.t
+      schema = nameOf(first);
+      nameToken = items[i + 1];
+      i += 2;
+    }
+    const name = nameOf(nameToken);
+    source = resolveTable(name, ctes, catalog) ??
+      { name, columns: [], partial: true, kind: "unknown", schema, nameToken, call: items[i]?.type === "group" };
     if (items[i]?.type === "group" && catalog.tableFunctions?.[name.toLowerCase()]) {
       source = { name, columns: catalog.tableFunctions[name.toLowerCase()].map((c) => ({ name: c })), kind: "function" };
       i++;
@@ -94,7 +100,7 @@ function readSource(items, i, ctes, catalog) {
   else if (items[i]?.type === "ident" || (items[i]?.type === "word" && !NOT_ALIAS.has(items[i].text.toUpperCase()))) {
     alias = nameOf(items[i++]);
   }
-  return { next: i, sources: [{ ...source, alias, start: first.start }] };
+  return { next: i, sources: [{ ...source, alias, start: first.start, end: items[i - 1].end }] };
 }
 
 // Everything named from items[i] on: `a, b JOIN c ON ...`, to the end of FROM.
@@ -229,6 +235,30 @@ function selectList(core, sources) {
 export function findSource(name, sources) {
   // An alias hides the table's own name, but accept that too while typing.
   return sources.find((s) => s.alias && same(s.alias, name)) ?? sources.find((s) => s.name && same(s.name, name)) ?? null;
+}
+
+// ---- the whole script -----------------------------------------------------------
+/** Every FROM/JOIN/INTO/UPDATE/... entry that names no table, view or CTE we know of. */
+export function unknownSources(sql, catalog) {
+  const out = [];
+  const visit = (group, outer) => {
+    let ctes = outer, rest = 0;
+    if (group.query) ({ ctes, rest } = readCtes(group.items, outer, catalog));
+    if (group.query) {
+      for (const core of splitOn(group.items.slice(rest), (t) => isWord(t, ...COMPOUND))) {
+        out.push(...coreSources(core, ctes, catalog).filter((s) => s.kind === "unknown"));
+      }
+    }
+    // SQLite lets the tables of one WITH refer to each other in any order.
+    for (const it of group.items) if (it.type === "group") visit({ items: it.items, query: isQuery(it) }, ctes);
+  };
+  for (const { tokens, trigger } of splitStatements(sql)) {
+    const begin = trigger ? tokens.findIndex((t) => isWord(t, "BEGIN")) : -1;
+    const parts = begin === -1 ? [tokens]
+      : [tokens.slice(0, begin), ...splitOn(tokens.slice(begin + 1), (t) => isPunct(t, ";"))];
+    for (const part of parts) if (part.length) visit({ items: nest(part).items, query: true }, []);
+  }
+  return out;
 }
 
 // ---- the caret ------------------------------------------------------------------

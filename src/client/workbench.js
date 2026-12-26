@@ -319,6 +319,7 @@ class SqlWorkbench extends LitElement {
   async _loadCatalog() {
     try { this._catalog = await this._get("/catalog"); }
     catch { this._catalog = {}; }
+    this._editor?.catalogChanged();
     // Forget ticks on columns that are gone, after a switch or a committed change.
     this._picked = this._picked.filter((p) => this._catalog.tables?.[p.table]?.columns.some((c) => c.name === p.column));
   }

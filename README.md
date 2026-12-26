@@ -113,6 +113,8 @@ Options:
   `Ctrl+Space` asks explicitly, `Enter`/`Tab` accept, `Esc` dismisses.
 - **Joins from foreign keys**: after `JOIN`, autocomplete offers the related tables
   with the `ON` condition written; after `ON`, just the condition.
+- **Unknown tables are underlined** as you type; hover for the likely name and a
+  one-click fix, including an alias written the wrong way round.
 - **Several columns at once**: where a column list can go, tick columns in the
   popup with `Space` (`Ctrl+Space` if you've typed a filter, `Ctrl+A` for all) and
   `Enter` inserts them in that order. `Tab` straight after `*` or `p.*` writes out
@@ -192,6 +194,7 @@ src/client/
   editor.js           # the CodeMirror SQL editor
   complete.js         # what autocomplete offers, and in what order
   scope.js            # which tables and aliases the caret can see
+  problems.js         # finds table names that don't exist
   picker.js           # ticking several columns in the autocomplete popup
   relations.js        # joins, from the catalog's foreign keys
   expand.js           # `*` written out as its columns

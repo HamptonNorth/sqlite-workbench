@@ -1,7 +1,7 @@
 // The SQL editor: a CodeMirror view, set up for SQLite. Knows nothing about the
 // rest of the UI - workbench.js gives it callbacks and tells it which tab to show.
 
-import { EditorState } from "@codemirror/state";
+import { EditorState, StateEffect } from "@codemirror/state";
 import {
   EditorView, keymap, placeholder, lineNumbers, drawSelection, dropCursor, rectangularSelection,
   crosshairCursor, highlightActiveLine, highlightSpecialChars,
@@ -13,11 +13,13 @@ import {
   autocompletion, completionKeymap, closeCompletion, acceptCompletion, closeBrackets, closeBracketsKeymap,
   insertBracket, pickedCompletion,
 } from "@codemirror/autocomplete";
+import { linter } from "@codemirror/lint";
 import { SQLite } from "@codemirror/lang-sql";
 import { tags } from "@lezer/highlight";
 import { completionsFor } from "./complete.js";
 import { expandStar } from "./expand.js";
 import { columnPicker } from "./picker.js";
+import { findProblems } from "./problems.js";
 
 const highlight = HighlightStyle.define([
   { tag: tags.keyword, color: "#4338ca", fontWeight: "600" },
@@ -82,6 +84,22 @@ const expandStarAtCaret = (catalog) => (view) => {
   return true;
 };
 
+// Underline tables that don't exist; hovering says so and offers the likely one.
+const catalogChanged = StateEffect.define();
+const tableNames = (catalog) => linter((view) => findProblems({
+  sql: view.state.doc.toString(),
+  catalog: catalog(),
+  caret: view.hasFocus ? view.state.selection.main.head : null,
+}).map(({ from, to, message, fix }) => ({
+  from, to, message, severity: "error",
+  actions: fix ? [{ name: `Change to ${fix.insert}`, // Given current positions, which editing elsewhere may have moved.
+    apply: (v, at, end) => v.dispatch({ changes: { from: at, to: end + fix.to - to, insert: fix.insert }, userEvent: "input.fix" }) }] : [],
+})), {
+  delay: 400,
+  // Moving off a name you were typing counts too, as does a new schema.
+  needsRefresh: (u) => u.selectionSet || u.focusChanged || u.transactions.some((t) => t.effects.some((e) => e.is(catalogChanged))),
+});
+
 /**
  * @param {object} o
  * @param {ShadowRoot|Document} o.root  where the editor is mounted (for its styles)
@@ -120,6 +138,7 @@ export function createEditor({ root, catalog, onChange, onRun }) {
     SQLite.extension, syntaxHighlighting(highlight),
     autocompletion({ override: [source], icons: false, tooltipClass: picker.tooltipClass, addToOptions: [picker.tickBox] }),
     EditorView.lineWrapping,
+    tableNames(catalog),
     placeholder("One statement per run, e.g.  SELECT * FROM users LIMIT 20;"),
     EditorView.contentAttributes.of({ "aria-label": "SQL editor", spellcheck: "false" }),
     EditorView.updateListener.of((u) => { if (u.docChanged) onChange(u.state.doc.toString()); }),
@@ -137,6 +156,7 @@ export function createEditor({ root, catalog, onChange, onRun }) {
     get sql() { return view.state.doc.toString(); },
     get caret() { return view.state.selection.main.head; },
     focus() { view.focus(); },
+    catalogChanged() { view.dispatch({ effects: catalogChanged.of(null) }); },
 
     /** Show a tab. Restores its caret and undo history if its text is unchanged. */
     show(id, sql) {

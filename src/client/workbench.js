@@ -20,6 +20,7 @@
 import { LitElement, html, css } from "lit";
 import { guard } from "lit/directives/guard.js";
 import { createEditor } from "./editor.js";
+import { schemaDoc } from "./schema-doc.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
 import { displayValue, formatTable } from "../shared/values.js";
 import { historyEntry } from "../shared/history.js";
@@ -873,17 +874,11 @@ class SqlWorkbench extends LitElement {
     this._docBusy = true; this._error = "";
     try {
       const schemas = await Promise.all(names.map((n) => this._get(`/schema/${encodeURIComponent(n)}`)));
-      const stamp = new Date().toISOString().slice(0, 10);
-      const parts = [
-        "# database schema",
-        "",
-        `_Generated ${stamp} · ${names.length} table(s): ${names.join(", ")}_`,
-        "",
-      ];
-      for (const s of schemas) {
-        parts.push(`## ${s.name}${s.type === "view" ? " (view)" : ""}`, "", "```sql", s.ddl, "```", "");
-      }
-      download(`schema-${stamp}.md`, parts.join("\n"));
+      // Another window may have switched database; don't put the wrong path on the file.
+      const path = (await this._get("/capabilities")).database?.path;
+      if (path !== this._dbPath) throw new Error("the workbench was switched to another database from another window. Reload the page.");
+      const { file, text } = schemaDoc(path, schemas, new Date().toISOString().slice(0, 10));
+      download(file, text);
       this._docTables = null;
     } catch (e) {
       this._error = `Could not build schema doc: ${e.message}`;

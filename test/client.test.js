@@ -367,3 +367,29 @@ test("restoring a snapshot shows what it would change first", async () => {
   expect(posted).toEqual([{ file, db: "/x/app.db" }]);
   expect(el._notice).toContain("Restored");
 });
+
+test("Document schema downloads a file named after the database, and not after a switch", async () => {
+  let path = "/x/app.db";
+  const ok = (reply) => () => ({ ok: true, status: 200, json: async () => reply });
+  const { el, button, settle } = await mount({
+    "/capabilities": () => ok({ canWrite: false, database: { path } })(),
+    "/tables": ok({ tables: [{ name: "t", type: "table" }] }),
+    "/schema/t": ok({ name: "t", type: "table", ddl: "CREATE TABLE t (id)" }),
+  });
+  const saved = [];
+  const onClick = (e) => { if (e.target.download) { saved.push(e.target.download); e.preventDefault(); } };
+  document.addEventListener("click", onClick, true);
+  try {
+    const save = async () => {
+      button("Document schema").click(); await settle();
+      el._docAll(true); await settle();
+      button("Download .md").click(); await settle(); await settle();
+    };
+    await save();
+    expect(saved).toEqual([expect.stringMatching(/^app-schema-\d{4}-\d\d-\d\d\.md$/)]);
+    path = "/x/other.db";
+    await save();
+    expect(saved.length).toBe(1);
+    expect(el._error).toContain("switched to another database");
+  } finally { document.removeEventListener("click", onClick, true); }
+});

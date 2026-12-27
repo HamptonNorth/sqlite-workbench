@@ -150,7 +150,7 @@ Options:
   sidecar instead. SQL can contain personal data, which is why that's opt-in.
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
-  statements.
+  statements, named after the database and headed with its full path.
 - **Snippets**: saved queries, **per database**, shared across users, owner-only
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or
@@ -226,6 +226,7 @@ src/client/
   relations.js        # joins, from the catalog's foreign keys
   expand.js           # `*` written out as its columns
   generate.js         # SQL from columns ticked in the sidebar
+  schema-doc.js       # the Markdown file from "Document schema"
   grid.js             # the results table
   rows.js             # sorting and filtering its rows
   copy.js             # its rows as CSV, JSON, Markdown or INSERT

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">
+  <!-- The Redmug mug, with a database cylinder for a body. The gaps are see-through. -->
+  <g fill="#d01212">
+    <path d="M2 5.4A7.5 2.4 0 0 1 17 5.4V8.1A7.5 2.4 0 0 1 2 8.1Z"/>
+    <path d="M2 9.5A7.5 2.4 0 0 0 17 9.5V12.4A7.5 2.4 0 0 1 2 12.4Z"/>
+    <path d="M2 13.8A7.5 2.4 0 0 0 17 13.8V15.4C17 18.9 14 21 9.5 21S2 18.9 2 15.4Z"/>
+    <path d="M16.95 7H18.5C20.417 7 22 8.477 22 10.333V12.667C22 14.523 20.417 16 18.5 16H16.95V14H18.5C19.343 14 20 13.387 20 12.667V10.333C20 9.613 19.343 9 18.5 9H16.95Z"/>
+  </g>
+  <ellipse cx="9.5" cy="5.4" rx="5.9" ry="1.35" fill="#ffb3b3"/>
+</svg>

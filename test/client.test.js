@@ -288,6 +288,28 @@ async function editable(replies = {}) {
   return { ...m, posted, g, cell, key, enter, inGrid };
 }
 
+test("read-only: a double-click offers to allow editing, then edits that cell", async () => {
+  let write = false;
+  const modes = [];
+  const { el, g, cell, settle, button, $ } = await editable({
+    "/capabilities": () => answer({ canWrite: write, canSwitch: true, canOpen: true, database: { path: "/x/app.db", name: "app.db" } }),
+    "/mode": (body) => { modes.push(body); write = body.write; return answer({ ok: true, canWrite: write }); },
+  });
+  expect($(".badge").textContent).toBe("read-only");
+  expect(button("Open…")).toBeDefined();
+  cell(1, 1).dispatchEvent(new window.Event("dblclick", { bubbles: true }));
+  await settle();
+  $(".dialog .link").click();                    // "Allow editing", in the viewer
+  await settle(); await settle();
+  expect(modes).toEqual([{ write: true, db: "/x/app.db" }]);
+  expect($(".badge").textContent).toBe("read / write");
+  expect(g.querySelector(".celledit textarea").value).toBe("two");
+  expect(el._cellView).toBe(null);
+  button("Make read-only").click();
+  await settle();
+  expect($(".badge").textContent).toBe("read-only");
+});
+
 test("an edited cell waits, is previewed, and only then committed", async () => {
   const { el, posted, settle, $, button, enter, cell, inGrid } = await editable();
   await enter(0, 1, "uno");
@@ -296,7 +318,7 @@ test("an edited cell waits, is previewed, and only then committed", async () => 
 
   inGrid("Preview changes").click();
   await settle();
-  const sent = { table: "t", key: ["id"], edits: [{ key: [1], set: [["note", "one", "uno"]] }], db: "/x/app.db" };
+  const sent = { table: "t", key: ["id"], edits: [{ key: [1], set: [["note", "one", "uno"]] }], deletes: [], inserts: [], db: "/x/app.db" };
   expect(posted).toEqual([sent]);
   expect($(".review").textContent).toContain("uno");
   button("Commit").click();
@@ -392,4 +414,86 @@ test("Document schema downloads a file named after the database, and not after a
     expect(saved.length).toBe(1);
     expect(el._error).toContain("switched to another database");
   } finally { document.removeEventListener("click", onClick, true); }
+});
+
+test("adds, duplicates and deletes rows, undoes them, and commits them together", async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.tables.t.columns[0].auto = true;
+  catalog.tables.t.columns[1].notnull = true;
+  const { posted, g, cell, key, settle, inGrid, $, button, el } = await editable({ "/catalog": () => answer(catalog) });
+  const rows = () => [...g.querySelectorAll("tr[data-r]")].map((tr) => [tr.className.trim().replace(/^odd ?/, ""), ...[...tr.querySelectorAll("td")].slice(1).map((td) => td.textContent)]);
+  const box = () => g.querySelector(".celledit textarea");
+  const type = async (text) => { box().value = text; await key("Enter"); };
+  const pick = async (r) => { cell(r, 0).dispatchEvent(new window.Event("pointerdown", { bubbles: true })); await settle(); };
+  expect([inGrid("Delete row").disabled, inGrid("Duplicate").disabled]).toEqual([true, true]);
+
+  inGrid("Add row").click(); await settle(); await settle();
+  expect(box().placeholder).toBe("required");           // straight into the first column to fill in
+  expect(rows()[2]).toEqual(["fresh", "auto", "required"]);
+  await type("three");
+  expect(rows()[2]).toEqual(["fresh", "auto", "three"]);
+
+  g.querySelector(".scroll").focus();
+  await key("ArrowUp"); await key("ArrowUp");            // row 1
+  inGrid("Duplicate").click(); await settle(); await settle();
+  await key("Escape");
+  expect(rows()[3]).toEqual(["fresh", "auto", "one"]);
+  await key("z", { ctrlKey: true });
+  expect(rows().length).toBe(3);
+
+  await key("ArrowUp");
+  inGrid("Delete row").click(); await settle();
+  expect(rows()[1]).toEqual(["gone", "2", "two"]);
+  expect(g.querySelector(".edits span").textContent).toBe("1 row added, 1 row deleted, not saved yet.");
+  expect(el._unsaved).toBe(2);
+  inGrid("Preview changes").click(); await settle();
+  expect(posted[0]).toEqual({ table: "t", key: ["id"], edits: [], deletes: [{ key: [2], was: [["id", 2], ["note", "two"]] }], inserts: [[["note", "three"]]], db: "/x/app.db" });
+  expect($(".review").textContent).toContain("New row");
+  expect($(".dbody").textContent).toContain("1 row added, 1 deleted");
+  // The grid may draw at any moment while the query runs again.
+  const grid = $("wb-grid"), broken = [], draw = grid.performUpdate;
+  grid.performUpdate = function () { try { return draw.call(this); } catch (e) { broken.push(e.message); throw e; } };
+  const drawing = setInterval(() => grid.requestUpdate(), 0);
+  button("Commit").click(); await settle(); await settle(); await settle();
+  clearInterval(drawing);
+  expect(broken).toEqual([]);
+  expect(posted[1]).toEqual({ ...posted[0], commit: true });
+  expect(el._unsaved).toBe(0);
+  expect(rows().length).toBe(2);
+});
+
+test("a new row can go into an empty table, and is refused if the query leaves out a required column", async () => {
+  const catalog = structuredClone(CATALOG);
+  Object.assign(catalog.tables.t.columns[0], { auto: true });
+  const origins = [{ table: "t", column: "id" }, { table: "t", column: "note" }];
+  const empty = await editable({ "/catalog": () => answer(catalog), "/run": () => read(["id", "note"], [], { origins }) });
+  empty.inGrid("Add row").click(); await empty.settle(); await empty.settle();
+  empty.g.querySelector(".celledit textarea").value = "first";
+  await empty.key("Enter");
+  expect(empty.cell(0, 1).textContent).toBe("first");
+  empty.el.remove();
+
+  catalog.tables.t.columns.push({ name: "code", type: "TEXT", notnull: true });
+  const partial = await editable({ "/catalog": () => answer(catalog) });
+  partial.inGrid("Add row").click(); await partial.settle();
+  expect(partial.g.querySelector(".said").textContent).toContain("needs code");
+  expect(partial.el._unsaved).toBe(0);
+});
+
+test("Tab goes from box to box in a new row, past what can't be typed", async () => {
+  const catalog = { tables: { t: { type: "table", columns: [{ name: "id", type: "INTEGER", pk: true, auto: true }, { name: "a", type: "TEXT" }, { name: "up", type: "TEXT", generated: true }, { name: "b", type: "INTEGER" }] } } };
+  const origins = ["id", "a", "up", "b"].map((column) => ({ table: "t", column }));
+  const { g, key, settle, inGrid, cell, el, button } = await editable({ "/catalog": () => answer(catalog), "/run": () => read(["id", "a", "up", "b"], [[1, "x", "X", 5]], { origins }),
+    "/mode": (body) => answer({ ok: true, canWrite: body.write }), "/capabilities": () => answer({ canWrite: true, canSwitch: true, database: { path: "/x/app.db" } }) });
+  const box = () => g.querySelector(".celledit textarea");
+  inGrid("Add row").click(); await settle(); await settle();
+  box().value = "¥"; await key("Tab"); await settle();
+  expect(box().getAttribute("aria-label")).toBe("Edit b");
+  box().value = "7"; await key("Tab"); await settle();
+  expect(box()).toBeNull();
+  expect([1, 2, 3].map((c) => cell(1, c).textContent)).toEqual(["¥", "computed", "7"]);
+  expect(el._result.added).toEqual([[undefined, "¥", undefined, 7]]);
+  globalThis.confirm = () => true;
+  try { button("Make read-only").click(); await settle(); } finally { delete globalThis.confirm; }
+  expect([el._unsaved, g.querySelectorAll("tr[data-r]").length]).toEqual([0, 1]);
 });

@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=SQLite Workbench
+GenericName=Database Workbench
+Comment=Query and safely edit SQLite databases
+Exec="@BIN@/sqlite-workbench" --app %f
+TryExec=@BIN@/sqlite-workbench
+Icon=sqlite-workbench
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;sqlite;database;query;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;
+StartupWMClass=@WINDOW@
+Actions=edit;
+
+[Desktop Action edit]
+Name=Open for Editing
+Exec="@BIN@/sqlite-workbench" --app --write

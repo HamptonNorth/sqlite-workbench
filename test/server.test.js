@@ -2,7 +2,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
@@ -13,8 +13,8 @@ const SLOW = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SE
 let dir, path, server, at;
 
 function start(opts = {}) {
-  const makeConnection = (dbPath) => {
-    const sqlite = openSqlite({ dbPath, write: opts.write ?? true });
+  const makeConnection = (dbPath, { write = opts.write ?? true } = {}) => {
+    const sqlite = openSqlite({ dbPath, write });
     const sidecar = openSidecar(dbPath);
     return { dbPath, sqlite, sidecar, close() { sqlite.close(); sidecar.close(); } };
   };
@@ -186,6 +186,69 @@ describe("running statements", () => {
 
       expect((await (await post("/explain", { sql: "SELECT * FROM e" })).json()).steps[0].detail).toBe("SCAN e");
     } finally { ro.stop(true); d.exec("DROP TABLE e"); d.close(); }
+  });
+
+  describe("switching mode and opening files", () => {
+    const using = async (opts, fn) => {
+      const s = start(opts);
+      const call = async (route, body) => {
+        const r = await fetch(`http://127.0.0.1:${s.port}/api${route}`, body && { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        return { status: r.status, ...(await r.json()) };
+      };
+      try { await fn(call); } finally { s.stop(true); }
+    };
+    const wipe = { sql: "DELETE FROM t" };
+
+    it("neither exists unless allowed", () => using({ write: false }, async (call) => {
+      expect((await call("/mode", { write: true })).status).toBe(404);
+      expect((await call("/open", {})).status).toBe(404);
+      expect((await call("/run", wipe)).status).toBe(403);
+      expect((await call("/run", { sql: "SELECT * FROM t" })).origins).toBeUndefined();
+    }));
+
+    it("switches to read/write and back", () => using({ write: false, canSwitch: true }, async (call) => {
+      expect((await call("/run", wipe)).status).toBe(403);
+      expect((await call("/run", { sql: "SELECT * FROM t" })).origins).toEqual([{ table: "t", column: "id" }]);
+      expect((await call("/mode", { write: true, db: "/another.db" })).status).toBe(409);
+      expect((await call("/mode", { write: true })).canWrite).toBe(true);
+      expect((await call("/run", wipe)).rowsAffected).toBe(rowCount());   // a preview
+      expect((await call("/connect", { name: "other.sqlite" })).canWrite).toBe(true);
+      expect((await call("/mode", { write: false })).canWrite).toBe(false);
+      expect((await call("/run", { ...wipe, commit: true })).status).toBe(403);
+    }));
+
+    it("won't promise to edit a file it can't change", () => using({ write: false, canSwitch: true }, async (call) => {
+      chmodSync(path, 0o444);
+      try {
+        const r = await call("/mode", { write: true });
+        expect([r.status, r.error]).toEqual([400, "You don't have permission to change h.sqlite."]);
+      } finally { chmodSync(path, 0o644); }
+      expect((await call("/capabilities")).canWrite).toBe(false);
+    }));
+
+    it("opens a file from anywhere, and stays put if it's cancelled or no database", async () => {
+      const away = mkdtempSync(join(tmpdir(), "sqlite-wb-away-"));
+      const found = join(away, "far.db"), text = join(away, "notes.db");
+      const d = new Database(found); d.exec("CREATE TABLE far (id INTEGER PRIMARY KEY)"); d.close();
+      writeFileSync(text, "not a database, just some text that is long enough to have a header".repeat(20));
+      let pick = null, asked;
+      const chooseFile = async (folder) => { asked = folder; return pick; };
+      try {
+        await using({ chooseFile }, async (call) => {
+          const current = async () => (await call("/capabilities")).database.path;
+          expect((await call("/open", {})).cancelled).toBe(true);
+          expect(asked).toBe(dir);
+          pick = text;
+          const bad = await call("/open", {});
+          expect([bad.status, bad.error]).toEqual([400, expect.stringContaining("Could not open notes.db")]);
+          expect(await current()).toBe(path);
+          pick = found;
+          expect((await call("/open", { path: "/etc/passwd" })).database.path).toBe(found);   // the page has no say
+          expect((await call("/tables")).tables.map((t) => t.name)).toEqual(["far"]);
+          expect((await call("/databases")).local.map((l) => l.name)).toEqual(["far.db", "notes.db"]);
+        });
+      } finally { rmSync(away, { recursive: true, force: true }); }
+    });
   });
 
   // Last: it leaves the server on the other database.

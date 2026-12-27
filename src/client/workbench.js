@@ -26,7 +26,7 @@ import { displayValue, formatTable } from "../shared/values.js";
 import { historyEntry } from "../shared/history.js";
 import { loadHistory, addHistory, clearHistory, searchHistory } from "./history.js";
 import { copyText } from "./clipboard.js";
-import { collectEdits, editPlan } from "./edits.js";
+import { clearPending, collectEdits, editPlan, pendingCount } from "./edits.js";
 import { readPlan } from "./plan.js";
 import { newView } from "./grid.js";   // also registers <wb-grid>
 
@@ -127,6 +127,8 @@ class SqlWorkbench extends LitElement {
     _notice:   { state: true },
     _busy:     { state: true },
     _canWrite: { state: true },
+    _canSwitch: { state: true },  // between read-only and read/write
+    _canOpen:  { state: true },   // any database, through a file dialog
     _databases:{ state: true },   // { current, local[], projects[] } | null
     _projectInfo: { state: true },// a remote project shown in the "how to" modal | null
     _scripts:  { state: true },   // { investigate?, edit? } cached full scripts
@@ -172,7 +174,7 @@ class SqlWorkbench extends LitElement {
     this._error = "";
     this._notice = "";
     this._busy = false;
-    this._canWrite = false;
+    this._canWrite = this._canSwitch = this._canOpen = false;
     this._databases = null;
     this._projectInfo = null;
     this._scripts = {};
@@ -296,11 +298,12 @@ class SqlWorkbench extends LitElement {
   get _isSql() { return this._tab?.kind === "sql"; }
   // The last result, only while its own tab is showing.
   get _shown() { return this._result?.tabId === this._active ? this._result : null; }
-  // Cells edited but not committed. They belong to the one result we hold, so
+  // Cells edited, and rows added or deleted, but not committed. They belong to the one result we hold, so
   // anything about to replace that asks first.
-  get _unsaved() { return this._result?.edits?.size ?? 0; }
+  get _unsaved() { return pendingCount(this._result); }
   _mayDiscard() {
     const n = this._unsaved;
+    if (n !== (this._result?.edits?.size ?? 0)) return confirm(`Discard ${n} change${n === 1 ? "" : "s"} that ${n === 1 ? "hasn't" : "haven't"} been saved?`);
     return !n || confirm(`Discard ${n} edited cell${n === 1 ? "" : "s"} that ${n === 1 ? "hasn't" : "haven't"} been saved?`);
   }
   // A previewed write that may be committed: only while the editor still holds
@@ -329,12 +332,30 @@ class SqlWorkbench extends LitElement {
     try {
       const caps = await this._get("/capabilities");
       this._canWrite = !!caps.canWrite;
+      this._canSwitch = !!caps.canSwitch;
+      this._canOpen = !!caps.canOpen;
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
       this._persistTabs = !!caps.persistTabs;
       this._serverHistory = !!caps.history;
+      if (caps.database?.name) document.title = `${caps.database.name} - SQLite Workbench`;
+      if (caps.app) this._holdWindow();
     } catch { this._canWrite = false; }
     await this._restoreTabs();
+  }
+
+  // Tells the app its window is still open; it quits when this drops. Reconnects
+  // at once the first time, because timers are slow in a minimised window.
+  _holdWindow() {
+    if (this._window) return;
+    const connect = () => {
+      const ws = this._window = new WebSocket(`${location.origin.replace("http", "ws")}${this.base}/window`);
+      let opened = false;
+      ws.onopen = () => { opened = true; };
+      ws.onmessage = (e) => { if (e.data === "close") window.close(); };
+      ws.onclose = () => { if (opened) connect(); else setTimeout(connect, 1000); };
+    };
+    connect();
   }
 
   async _loadTables() {
@@ -387,10 +408,44 @@ class SqlWorkbench extends LitElement {
   }
 
   // Switch the server to another local database and reload everything for it.
-  async _connectTo(name) {
+  _connectTo(name) { return this._switchDb(() => this._post("/connect", { name })); }
+
+  // Any database on this computer, picked in the desktop's own file dialog.
+  _openFile() {
+    if (this._busy || !this._mayDiscard()) return;
+    return this._switchDb(() => this._post("/open", {}));
+  }
+
+  async _switchMode() {
+    if (this._busy || (this._canWrite && !this._mayDiscard())) return;
     this._error = ""; this._notice = ""; this._busy = true;
     try {
-      await this._post("/connect", { name });
+      this._canWrite = (await this._post("/mode", { write: !this._canWrite, db: this._dbPath })).canWrite;
+      if (!this._canWrite) {                    // nothing left that could be saved
+        if (this._result) this._result = this._withoutPending(this._result);
+        if (this._result?.mode === "write" && !this._result.committed) this._result = null;
+      }
+      this._notice = this._canWrite ? "Editing is on. Changes are still previewed before they're saved." : "Read-only: nothing can be changed.";
+    } catch (e) { this._failed(e); }
+    finally { this._busy = false; }
+  }
+
+  // From the viewer that a double-click opens while read-only.
+  async _editViewed({ r, c }) {
+    this._cellView = null;
+    await this._switchMode();
+    if (!this._canWrite) return;
+    await this.updateComplete;
+    const grid = this.renderRoot.querySelector("wb-grid");
+    await grid?.updateComplete;
+    grid?._openOrEdit(r, c);
+  }
+
+  async _switchDb(ask) {
+    this._error = ""; this._notice = ""; this._busy = true;
+    try {
+      const { cancelled, database } = await ask();
+      if (cancelled) return;
       // Schema tabs describe the OLD database - drop them; keep scratch SQL tabs.
       this._tabs = this._tabs.filter((t) => t.kind === "sql");
       if (this._tabs.length === 0) this._tabs = [sqlTab()];
@@ -399,7 +454,7 @@ class SqlWorkbench extends LitElement {
       this._picked = [];
       this._openTables = new Set();
       await Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
-      this._notice = `Connected to ${name}.`;
+      this._notice = `Connected to ${database.name}.`;
     } catch (e) {
       this._error = e.message;
       await this._loadDatabases();   // resync the dropdown to reality
@@ -624,14 +679,20 @@ class SqlWorkbench extends LitElement {
   // window showing that preview - so what's committed is what was looked at.
   async _previewEdits(plan) {
     const r = this._shown;
-    if (this._busy || !r?.edits?.size) return;
-    const { body, changes } = collectEdits(r, plan);
+    if (this._busy || !pendingCount(r)) return;
+    const { body, changes, removed } = collectEdits(r, plan);
     this._error = ""; this._notice = ""; this._busy = true;
     try {
       const preview = await this._post("/edit", { ...body, db: this._dbPath });
-      this._review = { body, changes, preview, result: r, db: this._dbPath };
+      this._review = { body, changes, removed, plan, preview, result: r, db: this._dbPath };
     } catch (e) { this._error = e.message; }
     finally { this._busy = false; }
+  }
+  // A new object, so that the grid lists its rows again: the new ones are gone.
+  _withoutPending(result) {
+    const r = { ...result, keepPlace: true };
+    clearPending(r);
+    return r;
   }
   async _commitEdits() {
     const v = this._review;
@@ -639,12 +700,21 @@ class SqlWorkbench extends LitElement {
     this._busy = true;
     try {
       const done = await this._post("/edit", { ...v.body, commit: true, db: v.db });
-      v.result.edits.clear();
+      const saved = this._withoutPending(v.result);
+      if (this._result === v.result) this._result = saved;
       this._notice = done.message;
       this._loadTables(); this._loadCatalog();
       // Show what the database holds now: triggers and column types have a say too.
       const r = await this._send("/run", { sql: v.result.sql, commit: false, db: v.db });
-      if (this._result === v.result) this._result = { ...r, sql: v.result.sql, tabId: v.result.tabId, keepPlace: true };
+      if (this._result === saved) this._result = { ...r, sql: v.result.sql, tabId: v.result.tabId, keepPlace: true };
+      // A new row may not be in the query's own results: say where it went.
+      if (done.added?.length) {
+        const shown = new Set(r.rows.map((row) => JSON.stringify(v.plan.keyAt.map((k) => displayValue(row[k])))));
+        const hidden = done.added.filter((key) => !shown.has(JSON.stringify(key))).length;
+        const names = done.added.slice(0, 5).map((key) => v.plan.key.map((k, i) => `${k} ${key[i]}`).join(", ")).join("; ");
+        this._notice = `${done.message} Added ${names}${done.added.length > 5 ? "; …" : ""}.${hidden
+          ? ` This query doesn't show ${done.added.length === 1 ? "it" : hidden === done.added.length ? "them" : `${hidden} of them`}: check its WHERE and LIMIT.` : ""}`;
+      }
     } catch (e) { this._failed(e); }
     finally { this._busy = false; this._review = null; }
   }
@@ -653,18 +723,24 @@ class SqlWorkbench extends LitElement {
     const v = this._review;
     if (!v) return "";
     const value = (x) => (x === null ? html`<i>NULL</i>` : x === "" ? html`<i>empty</i>` : displayValue(x));
-    const { rowsAffected: rows, sideChanges: side, statements } = v.preview;
+    const { sideChanges: side, statements } = v.preview;
+    const { edits, deletes, inserts } = v.body;
+    const what = [[inserts, "added"], [edits, "changed"], [deletes, "deleted"]].filter(([l]) => l.length)
+      .map(([l, verb], i) => `${l.length}${i ? "" : ` row${l.length === 1 ? "" : "s"}`} ${verb}`).join(", ");
     const close = () => { if (!this._busy) this._review = null; };
     return html`
       <div class="modal" @click=${close}>
         <div class="dialog wide" role="dialog" aria-label="Review changes" @click=${(e) => e.stopPropagation()}>
           <div class="dhead"><h3>Review changes to ${v.body.table}</h3><span class="spacer"></span>
             <button class="link" @click=${close}>Close</button></div>
-          <p class="dbody">${rows} row${rows === 1 ? "" : "s"} would change${side ? html`, <b>plus ${side} more via triggers or cascades</b>` : ""}. Nothing is saved yet.</p>
+          <p class="dbody">${what}${side ? html`, <b>plus ${side} more row${side === 1 ? "" : "s"} via triggers or cascades</b>` : ""}. Nothing is saved yet.</p>
           <div class="review">
             <table><thead><tr><th>Row</th><th>Column</th><th>Now</th><th>Becomes</th></tr></thead>
               <tbody>${v.changes.map((c) => html`<tr><td>${c.row}</td><td>${c.column}</td><td class="was">${value(c.was)}</td>
-                <td class="now">${value(c.now)}${c.warning ? html` <span class="warn">${c.warning}</span>` : ""}</td></tr>`)}</tbody></table>
+                <td class="now">${value(c.now)}${c.warning ? html` <span class="warn">${c.warning}</span>` : ""}</td></tr>`)}
+              ${inserts.map((row, n) => row.map(([column, now], k) => html`<tr><td>${k ? "" : `New row${inserts.length > 1 ? ` ${n + 1}` : ""}`}</td><td>${column}</td>
+                <td></td><td class="now">${value(now)}</td></tr>`))}
+              ${v.removed.map((d) => html`<tr><td>${d.row}</td><td class="was">Deleted</td><td class="was" colspan="2">${d.text}</td></tr>`)}</tbody></table>
             <details><summary>SQL</summary><pre class="ddl">${statements.join("\n")}</pre></details>
           </div>
           <div class="dfoot"><span class="muted">A snapshot is taken first, so this can be undone.</span><span class="spacer"></span>
@@ -917,7 +993,11 @@ class SqlWorkbench extends LitElement {
           <h1>SQL workbench</h1>
           ${this._version ? html`<span class="version" title="sqlite-workbench version">v${this._version}</span>` : ""}
           <span class="badge ${this._canWrite ? "rw" : "ro"}">${this._canWrite ? "read / write" : "read-only"}</span>
+          ${this._canSwitch ? html`<button class="link small" ?disabled=${this._busy} @click=${() => this._switchMode()}
+            title=${this._canWrite ? "Go back to a connection that can't change anything" : "Allow changes to this database"}>${this._canWrite ? "Make read-only" : "Allow editing"}</button>` : ""}
           ${this._renderConnect()}
+          ${this._canOpen ? html`<button class="link small" ?disabled=${this._busy} title="Open any SQLite database on this computer"
+            @click=${() => this._openFile()}>Open…</button>` : ""}
           <span class="spacer"></span>
           ${this._canWrite ? html`<button class="link" title="Put the database back to how it was before a committed change"
             @click=${() => this._openSnapshots()}>Snapshots</button>` : ""}
@@ -1009,7 +1089,7 @@ class SqlWorkbench extends LitElement {
             : ""}
         </div>
 
-        ${guard([this._shown, this._pending, this._wrapCells, this._catalog, this._canWrite], () => this._renderResult())}
+        ${guard([this._shown, this._pending, this._wrapCells, this._catalog, this._canWrite, this._canSwitch], () => this._renderResult())}
         ${this._renderCellModal()}
         ${this._renderHistory()}
         ${this._renderReview()}
@@ -1254,6 +1334,9 @@ class SqlWorkbench extends LitElement {
             <h3>${v.column}</h3>
             <span class="muted">${v.value.length} chars</span>
             <span class="spacer"></span>
+            ${this._canSwitch && !this._canWrite && editPlan(this._shown ?? {}, this._shown?.sql, this._catalog).table
+              ? html`<button class="link" title="The database is open read-only. This allows changes, then edits this cell"
+                  @click=${() => this._editViewed(v)}>Allow editing</button>` : ""}
             <button class="link" @click=${() => { this._cellView = null; }}>Close</button>
           </div>
           <pre class="cellfull">${v.value}</pre>
@@ -1290,6 +1373,8 @@ class SqlWorkbench extends LitElement {
     .link { background: none; border: 0; color: var(--dim); font-size: 14px;
       text-decoration: underline dotted; text-underline-offset: 2px; padding: 0; }
     .link:hover { color: var(--ink); }
+    .link.small { font-size: 12px; }
+    .link:disabled { opacity: .5; cursor: default; }
     .connect { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
     .connect select { font: inherit; font-size: 13px; color: var(--ink); padding: 3px 6px;
       border: 1px solid var(--border-strong); border-radius: 6px; background: #fff; max-width: 22rem; }

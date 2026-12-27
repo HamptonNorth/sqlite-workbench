@@ -11,7 +11,7 @@ import { displayValue } from "../shared/values.js";
 import { arrange, isNumeric } from "./rows.js";
 import { copyRows } from "./copy.js";
 import { copyText } from "./clipboard.js";
-import { canEdit, editedRow, parseInput, setEdit } from "./edits.js";
+import { addRow, canEdit, clearPending, editedRow, isAdded, parseInput, pendingCount, remember, setEdit, toggleDeleted, undo } from "./edits.js";
 
 const ROW_H = 22;
 const OVERSCAN = 12;        // rows kept ready above and below the view
@@ -94,13 +94,18 @@ class ResultGrid extends LitElement {
 
   // ---- which rows -----------------------------------------------------------
   _arrange(keepPlace = false) {
-    this._shown = arrange(this.result.rows, this.view);
+    this._list();
     this._editor = null;
     if (keepPlace && this._shown.length > (this._sel?.r2 ?? 0)) return;   // refreshed after an edit
     this._sel = null;
     this._from = 0;
     if (this.wrap) this._count = WRAP_STEP;
     if (this.hasUpdated) this._scroller.scrollTop = 0;
+  }
+  // New rows stay at the bottom, whatever the sort and filters.
+  _list() {
+    const { rows, added = [] } = this.result;
+    this._shown = [...arrange(rows, this.view), ...added.map((_, k) => rows.length + k)];
   }
   _change(patch) {
     Object.assign(this.view, patch);
@@ -262,7 +267,7 @@ class ResultGrid extends LitElement {
   // ---- editing --------------------------------------------------------------
   _editable(r, c) {
     const i = this._shown[r];
-    return i !== undefined && c >= 0 && canEdit(this.editing, c, this.result.rows[i][c]);
+    return i !== undefined && c >= 0 && !this.result.deleted?.has(i) && canEdit(this.editing, c, editedRow(this.result, i)[c]);
   }
   _openOrEdit(r, c) { if (this._editable(r, c)) this._startEdit(r, c); else this._open(r, c); }
 
@@ -286,8 +291,8 @@ class ResultGrid extends LitElement {
     await this.updateComplete;
     const ta = this.renderRoot.querySelector(".celledit textarea");
     if (!ta) return;
-    ta.value = typed ?? displayValue(value);
-    this._editor.start = displayValue(value).replace(/\r\n?/g, "\n");   // as a text box has it
+    ta.value = typed ?? (value === undefined ? "" : displayValue(value));
+    this._editor.start = (value === undefined ? "" : displayValue(value)).replace(/\r\n?/g, "\n");   // as a text box has it
     this._growEditor(ta);
     ta.focus();
     if (typed === undefined) ta.select(); else ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -315,15 +320,27 @@ class ResultGrid extends LitElement {
     const { value: text } = this.renderRoot.querySelector(".celledit textarea");
     this._editor = null;
     if (value !== undefined) this._edit([[ed.i, ed.c, value]]);
-    else if (keep && text !== ed.start) this._edit([[ed.i, ed.c, parseInput(text, this.result.rows[ed.i][ed.c], this.editing.types[ed.c])]]);
+    else if (keep && text !== ed.start) {
+      // Nothing typed in a new row leaves the column to SQLite.
+      const fresh = isAdded(this.result, ed.i);
+      this._edit([[ed.i, ed.c, fresh && text === "" ? undefined
+        : parseInput(text, fresh ? null : this.result.rows[ed.i][ed.c], this.editing.types[ed.c])]]);
+    }
     if (down || right || !keep || value !== undefined) {
-      const r = clamp(ed.r + down, 0, this._shown.length - 1), c = clamp(ed.c + right, 0, this.result.columns.length - 1);
+      const last = this.result.columns.length - 1, r = clamp(ed.r + down, 0, this._shown.length - 1);
+      let c = clamp(ed.c + right, 0, last);
       this._sel = { r, c, r2: r, c2: c };
+      // Filling in a new row: Tab goes straight into the next box.
+      if (right && isAdded(this.result, ed.i)) {
+        while (c > 0 && c < last && !this._editable(r, c)) c += right;
+        if (c !== ed.c && this._editable(r, c)) { this._startEdit(r, c); return; }
+      }
       this._reveal(r, c);
       this._scroller.focus({ preventScroll: true });
     }
   }
   _edit(changes) {
+    remember(this.result);
     for (const [i, c, value] of changes) setEdit(this.result, i, c, value);
     this._edited();
   }
@@ -334,24 +351,65 @@ class ResultGrid extends LitElement {
   _clearCells() {
     const b = this._box, changes = [];
     for (let r = b.top; r <= b.bottom; r++) {
-      for (let c = b.left; c <= b.right; c++) if (this._editable(r, c)) changes.push([this._shown[r], c, null]);
+      for (let c = b.left; c <= b.right; c++) if (this._editable(r, c)) changes.push([this._shown[r], c, isAdded(this.result, this._shown[r]) ? undefined : null]);
     }
     if (changes.length) this._edit(changes); else this._say("Those cells can't be edited.", true);
   }
   _undoEdit() {
-    const last = [...(this.result.edits?.keys() ?? [])].at(-1);
-    if (last === undefined) return;
-    this.result.edits.delete(last);
+    if (undo(this.result)) this._relist();
+  }
+  _discard() { clearPending(this.result); this._relist(); }
+  // After rows came or went.
+  _relist() {
+    this._editor = null;
+    this._list();
+    const last = this._shown.length - 1;
+    if (this._sel) this._sel = last < 0 ? null : { ...this._sel, r: Math.min(this._sel.r, last), r2: Math.min(this._sel.r2, last) };
     this._edited();
   }
-  _discard() { this.result.edits.clear(); this._edited(); }
+
+  get _chosen() { const b = this._box; return b ? this._shown.slice(b.top, b.bottom + 1) : []; }
+  async _addRows(like = [undefined]) {
+    const { missing, columns, auto } = this.editing;
+    if (missing.length) {
+      this._say(`A new row needs ${missing.join(", ")}, which this query leaves out. Use SELECT *.`, true);
+      return;
+    }
+    remember(this.result);
+    const first = this._shown.length;
+    for (const i of like) addRow(this.result, this.editing, i);
+    this._relist();
+    const c = Math.max(0, columns.findIndex((name, i) => name && !auto[i]));
+    this._sel = { r: first, c, r2: first, c2: c };
+    await this.updateComplete;
+    if (this._editable(first, c)) this._startEdit(first, c);
+  }
+  _deleteRows() {
+    remember(this.result);
+    toggleDeleted(this.result, this._chosen);
+    this._relist();
+    this._scroller.focus({ preventScroll: true });
+  }
+  _renderRowButtons() {
+    if (!this.editing?.table) return "";
+    const rows = this._chosen, s = rows.length === 1 ? "" : "s", none = !rows.length;
+    const restore = !none && rows.every((i) => this.result.deleted?.has(i));
+    return html`<span class="rowbtns">
+      <button title="A blank row, at the bottom" @click=${() => this._addRows()}>Add row</button>
+      <button ?disabled=${none} title=${none ? "Select a row first" : "New rows like the selected ones, without their key"}
+        @click=${() => this._addRows(rows)}>Duplicate</button>
+      <button ?disabled=${none} title=${none ? "Select a row first" : `${restore ? "Keep" : "Delete"} the selected row${s}. Nothing is saved until you commit`}
+        @click=${() => this._deleteRows()}>${restore ? "Keep" : "Delete"} row${none ? "" : s}</button></span>`;
+  }
 
   _renderEdits() {
-    const edits = this.result.edits;
-    if (!edits?.size) return "";
-    const rows = new Set([...edits.keys()].map((k) => k.split(":")[0])).size;
+    if (!pendingCount(this.result)) return "";
+    const { edits, added, deleted } = this.result;
+    const rows = new Set([...(edits?.keys() ?? [])].map((k) => k.split(":")[0])).size;
+    const what = [edits?.size && `${plural(edits.size, "cell")} changed in ${plural(rows, "row")}`,
+      added?.length && `${plural(added.length, "row")} added`, deleted?.size && `${plural(deleted.size, "row")} deleted`].filter(Boolean).join(", ");
     return html`<div class="edits" role="status">
-      <span>${plural(edits.size, "cell")} changed in ${plural(rows, "row")}, not saved yet.</span>
+      <span>${what}, not saved yet.</span>
       <button class="go" @click=${() => this.dispatchEvent(new CustomEvent("preview-edits"))}>Preview changes</button>
       <button @click=${() => this._discard()}>Discard</button></div>`;
   }
@@ -360,7 +418,7 @@ class ResultGrid extends LitElement {
     if (!ed) return "";
     const [label, value] = ed.value === null ? ["Set to empty text", ""] : ["Set to NULL", null];
     return html`<div class="celledit" style="top:${ed.top}px;left:${ed.left}px;width:${ed.width}px" @pointerdown=${(e) => e.stopPropagation()}>
-      <textarea rows="1" spellcheck="false" aria-label=${`Edit ${this.result.columns[ed.c]}`} placeholder=${ed.value === null ? "NULL" : ""}
+      <textarea rows="1" spellcheck="false" aria-label=${`Edit ${this.result.columns[ed.c]}`} placeholder=${ed.value === null ? "NULL" : ed.value === undefined ? this.editing.hints[ed.c] : ""}
         @keydown=${(e) => this._editKey(e)} @input=${(e) => this._growEditor(e.target)} @blur=${() => this._endEdit(true)}></textarea>
       <div><span>Enter keeps · Shift+Enter new line · Esc cancels</span>
         <button @pointerdown=${(e) => e.preventDefault()} @click=${() => this._endEdit(true, 0, 0, value)}>${label}</button></div>
@@ -372,7 +430,7 @@ class ResultGrid extends LitElement {
     if (!row || c < 0) return;
     const value = row[c];
     this.dispatchEvent(new CustomEvent("open-cell", {
-      detail: { column: this.result.columns[c], value: value === null ? "NULL" : displayValue(value) },
+      detail: { r, c, column: this.result.columns[c], value: value === null ? "NULL" : displayValue(value) },
     }));
   }
 
@@ -380,7 +438,7 @@ class ResultGrid extends LitElement {
   // What "Copy as" covers: the selection if there's more than a cell of it,
   // otherwise every row shown.
   _picked(always = false) {
-    const { columns } = this.result, b = this._box, row = (i) => editedRow(this.result, i);
+    const { columns } = this.result, b = this._box, row = (i) => editedRow(this.result, i).map((v) => v ?? null);
     if (!b || (!always && b.top === b.bottom && b.left === b.right)) {
       return { columns, rows: this._shown.map(row), all: true };
     }
@@ -417,13 +475,15 @@ class ResultGrid extends LitElement {
     const total = this._shown.length;
     const from = this.wrap ? 0 : Math.min(this._from, Math.max(0, total - this._count));
     const to = Math.min(total, from + this._count);
-    const narrowed = total !== rows.length;
+    const added = this.result.added?.length ?? 0, narrowed = total - added !== rows.length;
     return html`
       <div class="bar">
-        <span class="meta">${narrowed ? `${total.toLocaleString("en")} of ` : ""}${plural(rowCount, "row")} · ${ms}ms${capped
-          ? html` · <b title="Sorting, filtering and Copy work on the rows loaded here. To cover the whole result, put ORDER BY or WHERE in the query, or export it.">first ${rows.length.toLocaleString("en")} loaded</b>` : ""}${!this.editing || !rows.length ? ""
-          : this.editing.table ? " · double-click a cell to edit"
+        <span class="meta">${narrowed ? `${(total - added).toLocaleString("en")} of ` : ""}${plural(rowCount, "row")} · ${ms}ms${capped
+          ? html` · <b title="Sorting, filtering and Copy work on the rows loaded here. To cover the whole result, put ORDER BY or WHERE in the query, or export it.">first ${rows.length.toLocaleString("en")} loaded</b>` : ""}${!this.editing || (!rows.length && !this.editing.table) ? ""
+          : this.editing.table ? rows.length ? " · double-click a cell to edit" : ""
           : html` · <span class="why" title=${this.editing.reason}>can't be edited</span>`}</span>
+        ${this._renderRowButtons()}
+        ${!rows.length && this._said ? html`<span class="said ${this._said.bad ? "bad" : ""}" role="status">${this._said.text}</span>` : ""}
         ${rows.length ? html`
           <input class="search" type="search" placeholder="Find in results" aria-label="Find in results"
             .value=${search} @input=${(e) => this._change({ search: e.target.value })}>
@@ -481,12 +541,13 @@ class ResultGrid extends LitElement {
   _renderRow(i, r) {
     const row = editedRow(this.result, i), edits = this.result.edits;
     const b = this._box, inRow = b && r >= b.top && r <= b.bottom;
-    return html`<tr data-r=${r} class=${r % 2 ? "odd" : ""}>
-      <td class="n ${inRow ? "sel" : ""}" data-c="-1">${r + 1}</td>
+    const fresh = isAdded(this.result, i);
+    return html`<tr data-r=${r} class="${r % 2 ? "odd" : ""} ${fresh ? "fresh" : this.result.deleted?.has(i) ? "gone" : ""}">
+      <td class="n ${inRow ? "sel" : ""}" data-c="-1">${fresh ? "new" : r + 1}</td>
       ${row.map((v, c) => {
         const cls = [inRow && c >= b.left && c <= b.right ? "sel" : "", this._sel?.r2 === r && this._sel.c2 === c ? "at" : "",
-          edits?.has(`${i}:${c}`) ? "edited" : "", v === null ? "null" : this._numeric[c] ? "num" : ""].join(" ");
-        return html`<td class=${cls} data-c=${c}>${this._text(v)}</td>`;
+          edits?.has(`${i}:${c}`) ? "edited" : "", v === undefined ? (this.editing?.hints?.[c] === "required" ? "null need" : "null") : v === null ? "null" : this._numeric[c] ? "num" : ""].join(" ");
+        return html`<td class=${cls} data-c=${c}>${v === undefined ? this.editing?.hints?.[c] ?? "" : this._text(v)}</td>`;
       })}
     </tr>`;
   }
@@ -520,6 +581,13 @@ class ResultGrid extends LitElement {
     .edits .go { background: var(--amber); border-color: var(--amber); color: #fff; }
     td.edited, .odd td.edited, tr:hover td.edited { background: var(--amber-bg); color: var(--amber-ink); }
     td.edited.sel, tr:hover td.edited.sel { background: #fcd34d; }
+    button:disabled { opacity: .45; cursor: default; background: #fff; }
+    .rowbtns { display: inline-flex; gap: 4px; }
+    .fresh td, .fresh.odd td, tr.fresh:hover td { background: #dcfce7; }
+    .fresh td.null.need { color: #b45309; }
+    .gone td, .gone.odd td, tr.gone:hover td { background: #fee2e2; color: #991b1b; text-decoration: line-through; }
+    .fresh td.sel, .fresh.odd td.sel, tr.fresh:hover td.sel { background: #86efac; }
+    .gone td.sel, .gone.odd td.sel, tr.gone:hover td.sel { background: #fca5a5; }
     .celledit { position: absolute; z-index: 3; background: #fff; border: 1px solid #2563eb; border-radius: 4px;
       box-shadow: 0 6px 18px rgba(0,0,0,.18); }
     .celledit textarea { display: block; width: 100%; padding: 3px 7px; border: 0; outline: 0; resize: vertical; line-height: 16px;

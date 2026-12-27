@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar } from "../src/server/sidecar.js";
 import { handleCatalog, handleEdit, handleExplain, handleListSnapshots, handleRestore, handleRun, handleCompareSnapshot } from "../src/server/core.js";
-import { collectEdits, editPlan, parseInput, setEdit } from "../src/client/edits.js";
+import { addRow, collectEdits, editPlan, parseInput, remember, setEdit, toggleDeleted, undo } from "../src/client/edits.js";
 import { readPlan } from "../src/client/plan.js";
 
 let dir, path, db, app;
@@ -116,6 +116,105 @@ describe("saving edits", () => {
     const reader = openSqlite({ dbPath: path });
     expect(handleEdit(reader, base).status).toBe(403);             // no write connection to use
     reader.close();
+  });
+});
+
+describe("adding and deleting rows", () => {
+  const send = ({ r, plan }, opts = {}) => handleEdit(db, { ...collectEdits(r, plan).body, canWrite: true, commit: true, ...opts });
+  const add = (at, values) => { const i = addRow(at.r, at.plan); values.forEach((v, c) => { if (v !== undefined) setEdit(at.r, i, c, v); }); };
+  const all = (sql) => app.query(sql).values();
+
+  it("fills in what's left blank, and says which key the row got", () => {
+    app.exec("CREATE TABLE look (id INTEGER PRIMARY KEY NOT NULL, code TEXT NOT NULL UNIQUE, label TEXT DEFAULT 'none', n INT, twice AS (n * 2))");
+    const at = planFor("SELECT * FROM look");                   // empty, and still editable
+    expect(at.plan).toMatchObject({ hints: ["auto", "required", "default 'none'", "null", "computed"], missing: [] });
+    add(at, [undefined, "it's", undefined, 4]);
+    add(at, [undefined, "b", null]);
+    const dry = send(at, { commit: false }).body;
+    expect(dry).toMatchObject({ committed: false, rowsAffected: 2, sideChanges: 0 });
+    expect(all("SELECT * FROM look")).toEqual([]);
+    const wet = send(at).body;
+    expect(wet.statements).toEqual(["INSERT INTO look (code, n) VALUES ('it''s', 4);", "INSERT INTO look (code, label) VALUES ('b', NULL);"]);
+    expect(wet.added).toEqual([["1"], ["2"]]);
+    expect(all("SELECT * FROM look")).toEqual([[1, "it's", "none", 4, 8], [2, "b", null, null, null]]);
+    expect(planFor("SELECT id, label FROM look").plan.missing).toEqual(["code"]);
+  });
+
+  it("returns every kind of key", () => {
+    const pair = planFor("SELECT * FROM pair");
+    add(pair, ["y", 9, "v"]);
+    expect(send(pair).body.added).toEqual([["y", "9"]]);
+    const bare = planFor("SELECT rowid, * FROM bare");
+    add(bare, [undefined, "z"]);
+    expect(send(bare).body.added).toEqual([["3"]]);
+    app.exec("CREATE TABLE codes (code INTEGER PRIMARY KEY, v) WITHOUT ROWID");
+    expect(planFor("SELECT * FROM codes").plan.hints).toEqual(["required", "null"]);   // not numbered by itself
+  });
+
+  it("deletes only the row that was on screen", () => {
+    const at = planFor("SELECT * FROM p");
+    toggleDeleted(at.r, [1]);
+    app.exec("UPDATE p SET name = 'BOB' WHERE id = 2");
+    expect(send(at).body.error).toContain("id 2 isn't as it was");
+    expect(all("SELECT count(*) FROM p")).toEqual([[3]]);
+    const again = planFor("SELECT * FROM p");
+    toggleDeleted(again.r, [1]);
+    expect(send(again).body).toMatchObject({ committed: true, rowsAffected: 1 });
+    expect(all("SELECT id FROM p")).toEqual([[1], [3]]);
+  });
+
+  it("respects foreign keys, and counts what a cascade takes along", () => {
+    const at = planFor("SELECT * FROM p");
+    toggleDeleted(at.r, [0]);                                    // two children refer to it
+    expect(send(at).body.error).toContain("FOREIGN KEY");
+    app.exec("CREATE TABLE kid (id INTEGER PRIMARY KEY, p_id INT REFERENCES pair2(id) ON DELETE CASCADE); CREATE TABLE pair2 (id INTEGER PRIMARY KEY); INSERT INTO pair2 VALUES (1); INSERT INTO kid VALUES (1, 1), (2, 1)");
+    const c = planFor("SELECT * FROM pair2");
+    toggleDeleted(c.r, [0]);
+    expect(send(c, { commit: false }).body).toMatchObject({ rowsAffected: 1, sideChanges: 2 });
+  });
+
+  it("is all or nothing, along with edited cells, and can reuse a deleted key", () => {
+    const at = planFor("SELECT * FROM pair");
+    toggleDeleted(at.r, [0]);
+    add(at, ["x", 1, "afresh"]);
+    setEdit(at.r, 1, 2, "edited");
+    expect(send(at).body).toMatchObject({ rowsAffected: 3 });
+    expect(all("SELECT * FROM pair ORDER BY b")).toEqual([["x", 1, "afresh"], ["x", 2, "edited"]]);
+    const clash = planFor("SELECT * FROM pair");
+    toggleDeleted(clash.r, [clash.r.rows.findIndex((row) => row[1] === 1)]);
+    add(clash, ["x", 2, "taken"]);
+    const files = readdirSync(join(dir, "sql-snapshots")).length;
+    expect(send(clash).body.error).toContain("UNIQUE");
+    expect(all("SELECT count(*) FROM pair")).toEqual([[2]]);
+    expect(readdirSync(join(dir, "sql-snapshots")).length).toBe(files);
+  });
+
+  it("refuses a blank row, a computed column and a table's worth of deletes by mistake", () => {
+    const base = { table: "p", key: ["id"], canWrite: true, commit: true };
+    for (const over of [{ inserts: [[]] }, { inserts: [[["up", "X"]]] }, { inserts: [[["nope", 1]]] }, { inserts: ["x"] }, { inserts: "x" },
+      { deletes: [{ key: [] , was: [] }] }, { deletes: [{ was: [] }] }, { deletes: [{ key: [1] }] }, { deletes: [null] }, {}]) {
+      expect(handleEdit(db, { ...base, ...over }).status).toBe(400);
+    }
+    expect(handleEdit(db, { ...base, inserts: [[["name", "x"]]], canWrite: false }).status).toBe(403);
+    expect(all("SELECT count(*) FROM p")).toEqual([[3]]);
+  });
+
+  it("copies a row without its key, and undoes one step at a time", () => {
+    const { r, plan } = planFor("SELECT * FROM p");
+    remember(r); addRow(r, plan, 1);
+    expect(r.added).toEqual([[undefined, "bob", 2, null, 5, undefined]]);
+    remember(r); setEdit(r, 3, 1, "bill");
+    remember(r); setEdit(r, 0, 1, "x");
+    remember(r); toggleDeleted(r, [0, 3]);                       // the new row just goes
+    expect([r.added.length, [...r.deleted], r.edits.size]).toEqual([0, [0], 0]);
+    undo(r);
+    expect([r.added[0][1], r.deleted.size, r.edits.size]).toEqual(["bill", 0, 1]);
+    undo(r); undo(r);
+    expect(r.added[0][1]).toBe("bob");
+    undo(r);
+    expect([r.added.length, undo(r)]).toEqual([0, false]);
+    toggleDeleted(r, [0, 1]); toggleDeleted(r, [0, 1]);
+    expect(r.deleted.size).toBe(0);
   });
 });
 

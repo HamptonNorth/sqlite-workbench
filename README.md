@@ -41,7 +41,7 @@ Layered on top:
 | Layer | What it does |
 |---|---|
 | Read-only connection | SQLite refuses writes on it — the hard boundary for read users |
-| `--write` flag | No write connection is even opened without it |
+| Read-only until you say so | No write connection is even opened without `--write` or **Allow editing**. The page can only switch on your own computer: not with `--host` or `--allow-host` |
 | Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" (and how many more via triggers and cascades) and changes nothing. Only the exact SQL you previewed can be committed |
 | Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run). The last 10 per database are kept, in `sql-snapshots/` beside it, and can be restored from the UI |
 | Audit trail | Every executed statement recorded (who / sql / rows / committed / snapshot) |
@@ -74,14 +74,39 @@ bun run dev ./data/app.db --write
 
 Open the printed `http://127.0.0.1:9999` in your browser (desktop only).
 
+## Linux app
+
+The workbench also compiles into a single program that needs no Bun, with a menu
+entry and a window of its own. Linux only; building it needs Bun.
+
+```bash
+bun run install:app      # build, then install for this user, in ~/.local
+bun run uninstall:app    # databases, snapshots and settings are kept
+bun run build            # only make dist/sqlite-workbench
+bun run package          # a .deb in dist/, and a .rpm if rpmbuild is installed
+```
+
+Start **SQLite Workbench** from the menu. It opens the database you had open last, or
+asks for one the first time; **Open…** switches to another. You can also open a
+database from the file manager. It starts read-only; click **Allow editing** at the top to change that,
+or right-click the menu entry for **Open for Editing**.
+The window uses an installed Brave, Chrome, Chromium or Edge, with a profile of its
+own in `~/.config/sqlite-workbench`. Each database gets its own window, and the
+program stops when that closes.
+
+The program takes the same options as the CLI below. Without `--app` it works as
+usual, so it can be copied to a Linux server with the same type of CPU and no Bun.
+
 ## CLI
 
 ```
 sqlite-workbench <db.sqlite> [options]
 
 Options:
-  --write              enable editing (default: read-only)
-  --port <n>           port to listen on (default: 9999)
+  --app                open in a window of its own, and stop when it closes (Linux)
+  --write              start with editing on (default: read-only). You can also switch
+                       in the page, unless --host or --allow-host lets others in
+  --port <n>           port to listen on (default: 9999; any free one with --app)
   --host <addr>        address to bind (default: 127.0.0.1; use 0.0.0.0 to expose)
   --base <path>        API base path (default: /api)
   --data-dir <path>    databases the UI may switch to (default: the DB's folder)
@@ -131,6 +156,10 @@ Options:
   Each row must still hold the values you were looking at, so a change your app made
   meanwhile is never overwritten. `Delete` sets NULL, `Ctrl+Z` takes back the last
   edit. It works on a query of one table that includes its primary key (or `rowid`).
+- **Adding and deleting rows**, in the same results: **Add row** starts a blank one,
+  **Duplicate** copies the selected rows without their key, **Delete row** crosses
+  them out. All of it waits for the same preview and commit as edited cells, and
+  `Ctrl+Z` takes back one step at a time. What you leave blank gets its default.
 - **Snapshots** (with `--write`): see what each committed change was preceded by, compare
   that snapshot with the database now, and restore it. The current state is
   snapshotted first, so a restore can be undone too. It's safe while your app is
@@ -154,7 +183,10 @@ Options:
 - **Snippets**: saved queries, **per database**, shared across users, owner-only
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or
-  see the ops commands for a remote project.
+  see the ops commands for a remote project. **Open…** beside it opens any SQLite
+  file on your computer (Linux desktop only, with kdialog or zenity).
+- **Allow editing** switches to read/write, and **Make read-only** back. A
+  double-clicked cell offers it too.
 - Tab state persists across refresh via `sessionStorage`; `--persist-tabs` keeps
   it across browser restarts too, in the sidecar.
 
@@ -202,11 +234,14 @@ Layout:
 
 ```
 bin/cli.js            # arg parsing → starts the server + friendly banner
+bin/compiled.js       # the same, as the entry point of the compiled app
+src/app/              # the app window and file dialogs (--app)
 src/server/
   core.js             # framework-agnostic request handlers (the safety core)
   sqlite.js           # bun:sqlite: ro/rw connections, snapshots, WAL check
   server.js           # Bun.serve wrapper; switchable connection; serves the UI
   exec.js             # runs each statement in its own process (exec-child.js)
+  client-bundle.js    # bundles src/client; client-assets.js picks that or the embedded copy
   guard.js            # refuses requests from other websites
   sidecar.js          # .workbench/<db>.sqlite: audit trail, snippets, history
   registry.js         # project registry loader

@@ -1,8 +1,8 @@
 // The process that runs one statement. Reads a job as JSON on stdin, prints
 // { status, body } as JSON on stdout, exits. Started by exec.js.
 //
-//   { op: "run",    dbPath, write, sql, commit, who }
-//   { op: "edit",   dbPath, write, table, key, edits, commit, who }
+//   { op: "run",    dbPath, write, sql, commit, who, origins }
+//   { op: "edit",   dbPath, write, table, key, edits, deletes, inserts, commit, who }
 //   { op: "export", dbPath, sql, format }
 //   { op: "compare", dbPath, file }          a snapshot with the database now
 //   { op: "restore", dbPath, write, file, who }
@@ -37,8 +37,8 @@ try {
     case "export": result = handleExport(sqlite, job); break;
     case "compare": result = handleCompareSnapshot(sqlite, { file: job.file, log: sidecar.snapshotLog() }); break;
     case "restore": result = await handleRestore(sqlite, { file: job.file, log: sidecar.snapshotLog(), ...by }); break;
-    case "edit": result = handleEdit(sqlite, { table: job.table, key: job.key, edits: job.edits, commit, ...by }); break;
-    default: result = handleRun(sqlite, { sql: job.sql, commit, ...by });
+    case "edit": result = handleEdit(sqlite, { table: job.table, key: job.key, edits: job.edits, deletes: job.deletes, inserts: job.inserts, commit, ...by }); break;
+    default: result = handleRun(sqlite, { sql: job.sql, commit, origins: write || job.origins === true, ...by });
   }
 } finally {
   sqlite.close();

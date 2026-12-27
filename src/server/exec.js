@@ -11,7 +11,10 @@
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 
-const CHILD = fileURLToPath(new URL("./exec-child.js", import.meta.url));
+// The compiled app has no script on disk, so it starts itself (bin/compiled.js).
+const SCRIPT = fileURLToPath(new URL("./exec-child.js", import.meta.url));
+/* global WORKBENCH_COMPILED - defined by scripts/build.js */
+const [CHILD, CWD] = typeof WORKBENCH_COMPILED !== "undefined" ? ["--run-job", "/"] : [SCRIPT, dirname(SCRIPT)];
 
 // Reads in flight, so quitting the server doesn't orphan a runaway query.
 const killable = new Set();
@@ -27,7 +30,7 @@ process.on("exit", () => { for (const c of killable) c.kill("SIGKILL"); });
  */
 export async function runJob(job, { canKill = false, timeoutMs = 0, signal } = {}) {
   const child = Bun.spawn([process.execPath, CHILD], {
-    cwd: dirname(CHILD),
+    cwd: CWD,
     stdin: new Blob([JSON.stringify(job)]),
     stdout: "pipe",
     stderr: "pipe",

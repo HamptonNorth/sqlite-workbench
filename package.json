@@ -11,7 +11,11 @@
   "scripts": {
     "start": "bun run bin/cli.js",
     "dev": "bun --hot bin/cli.js",
-    "test": "bun test test/"
+    "test": "bun test test/",
+    "build": "bun scripts/build.js",
+    "package": "bun run build && bun scripts/package.js",
+    "install:app": "bun run build && bun scripts/install.js",
+    "uninstall:app": "bun scripts/install.js --uninstall"
   },
   "engines": {
     "bun": ">=1.5.0"

@@ -4,16 +4,16 @@
 // logic lives in core.js as plain functions, and this file just maps HTTP to
 // those. No web framework, so a future Node port stays cheap.
 
-import { fileURLToPath } from "node:url";
-import { readdirSync, existsSync, statSync } from "node:fs";
-import { resolve, join, basename, sep } from "node:path";
+import { readdirSync, existsSync, statSync, accessSync, constants } from "node:fs";
+import { resolve, join, basename, dirname, sep } from "node:path";
 import {
   handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
 import { loadProjects, getProject } from "./registry.js";
 import { projectScript } from "./opsplan.js";
-import { VERSION } from "./version.js";
+import { VERSION, NAME } from "./version.js";
+import { clientFiles } from "./client-assets.js";
 import { refuse } from "./guard.js";
 import { runJob } from "./exec.js";
 import { historyEntry } from "../shared/history.js";
@@ -33,34 +33,16 @@ function listLocalDbs(dataDir) {
 const html = String.raw;
 
 // ---- client assets ---------------------------------------------------------
-// The UI is one Shadow-DOM web component bundled in-process with Bun.build, so
-// "just run the CLI" works with no separate build step and no CDN dependency.
-// Built once, lazily, and cached (keyed by the API base so the mounted element's
-// `base` attribute matches --base).
-const clientDir = fileURLToPath(new URL("../client/", import.meta.url));
+// Prepared once, lazily, and cached (the API base is fixed for a server's life).
 let _assetsPromise = null;
 
 async function buildAssets(base) {
-  const res = await Bun.build({
-    entrypoints: [`${clientDir}workbench.js`],
-    target: "browser",
-    format: "esm",
-    splitting: true,
-    minify: true,
-  });
-  if (!res.success) {
-    throw new AggregateError(res.logs, "client bundle failed");
-  }
   const assets = new Map();
-  for (const out of res.outputs) {
-    const name = "/" + out.path.replace(/^\.?\//, "");
-    assets.set(name, { body: await out.text(), type: out.type || "text/javascript" });
-  }
+  for (const [name, text] of await clientFiles()) assets.set(`/${name}`, { body: text, type: "text/javascript; charset=utf-8" });
   // index.html is static; inject the configured API base into the mount point.
-  let shell = await Bun.file(`${clientDir}index.html`).text();
+  let shell = assets.get("/index.html").body;
   if (base !== "/api") shell = shell.replace('base="/api"', `base="${base}"`);
-  assets.set("/", { body: shell, type: "text/html; charset=utf-8" });
-  assets.set("/index.html", { body: shell, type: "text/html; charset=utf-8" });
+  for (const path of ["/", "/index.html", `/${NAME}`]) assets.set(path, { body: shell, type: "text/html; charset=utf-8" }); // the last is the app window's
   return assets;
 }
 
@@ -152,15 +134,35 @@ async function readJson(req) {
  *   (localhost dev), write follows --write, identity null, not admin.
  * @param {number} [opts.queryTimeoutMs] stop a read after this long; 0 = never
  * @param {boolean} [opts.history] record every query run, in the sidecar
+ * @param {boolean} [opts.canSwitch] the page may switch between read-only and
+ *   read/write. Only for someone at their own computer: see bin/cli.js.
+ * @param {(folder: string, signal: AbortSignal) => Promise<string|null>} [opts.chooseFile]
+ *   shows a file dialog, so the page can open any database. The page never sends
+ *   a path itself: only the person at the computer can pick one.
+ * @param {(path: string) => void} [opts.onSwitch] told when another database is opened
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
+ * @param {(count: number) => void} [opts.onPages] told how many pages are open,
+ *   each time that changes. For the app, which quits when its window closes.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  history = false, queryTimeoutMs = 30_000, allowHosts = [] } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [], onPages, canSwitch = false, chooseFile, onSwitch } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
-  const dataDirResolved = resolve(dataDir);
+  let dataDirResolved = resolve(dataDir);   // follows a database opened elsewhere
+  let choosing = null;                       // the file dialog on screen
+
+  // Read/write carries over to the next database, as --write always has.
+  function switchTo(path, write = conn.sqlite.canWrite) {
+    const next = makeConnection(path, { write });
+    try { next.sqlite.listTables(); }          // opening is lazy; this proves it's a database
+    catch (e) { next.close(); throw e; }
+    const prev = conn;
+    conn = next;
+    prev.close();
+    onSwitch?.(path);
+  }
 
   const canRead = policy?.canRead ?? (() => true);
   const canWrite = policy?.canWrite ?? (() => conn.sqlite.canWrite);
@@ -192,7 +194,15 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
 
   const currentDb = () => ({ name: basename(conn.dbPath), path: conn.dbPath });
 
+  const pages = new Set();
+  const websocket = {
+    open(ws) { pages.add(ws); onPages?.(pages.size); },
+    close(ws) { pages.delete(ws); onPages?.(pages.size); },
+    message() {},
+  };
+
   const server = Bun.serve({
+    websocket,
     hostname: host,
     port,
     async fetch(req, srv) {
@@ -215,10 +225,16 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         // enable/disable the write path. It's a capability flag, not data.
         if (route === "/capabilities") {
           const w = canWrite(req);
-          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs, history });
+          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs, history, app: !!onPages,
+            canSwitch, canOpen: !!chooseFile });
         }
 
         if (!canRead(req)) return json({ error: "forbidden" }, 403);
+
+        // Held open by the page for as long as the app's window is.
+        if (route === "/window" && onPages) {
+          return srv.upgrade(req) ? undefined : json({ error: "expected a WebSocket" }, 426);
+        }
 
         // What can we connect to: the current db, local databases in the data
         // dir, and remote projects from the registry (open-by-explanation only).
@@ -261,14 +277,45 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
             return json({ error: "no such database" }, 404);
           }
           try {
-            const next = makeConnection(target);
-            const prev = conn;
-            conn = next;
-            prev.close();
+            switchTo(target);
             return json({ ok: true, database: currentDb(), canWrite: conn.sqlite.canWrite });
           } catch (e) {
             return json({ error: `could not open database: ${e.message}` }, 500);
           }
+        }
+
+        // Open any database, picked in a file dialog on this computer.
+        if (method === "POST" && route === "/open" && chooseFile) {
+          if (choosing) return json({ error: "The file dialog is already open. It may be behind this window." }, 409);
+          srv.timeout(req, 0);                 // someone may take their time
+          choosing = new AbortController();
+          let file;
+          try { file = await chooseFile(dirname(conn.dbPath), AbortSignal.any([req.signal, choosing.signal])); }
+          catch (e) { return json({ error: e.message }, 500); }
+          finally { choosing = null; }
+          if (!file || req.signal.aborted) return json({ cancelled: true });
+          const target = resolve(file);
+          if (target.endsWith(".workbench.sqlite")) return json({ error: "that's a workbench sidecar, not a database" }, 400);
+          try { switchTo(target); }
+          catch (e) { return json({ error: `Could not open ${basename(target)}: ${e.message}` }, 400); }
+          dataDirResolved = dirname(target);
+          return json({ ok: true, database: currentDb() });
+        }
+
+        // Switch between read-only and read/write. Read-only is still a connection
+        // that can't write; switching replaces it.
+        if (method === "POST" && route === "/mode" && canSwitch) {
+          const body = await readJson(req);
+          const wrong = wrongDb(conn, body.db);
+          if (wrong) return wrong;
+          const write = body.write === true;
+          if (write) {
+            try { accessSync(conn.dbPath, constants.W_OK); }
+            catch { return json({ error: `You don't have permission to change ${basename(conn.dbPath)}.` }, 400); }
+          }
+          try { switchTo(conn.dbPath, write); }
+          catch (e) { return json({ error: `could not reopen the database: ${e.message}` }, 500); }
+          return json({ ok: true, canWrite: canWrite(req) });
         }
 
         if (method === "GET" && route === "/tables") {
@@ -300,7 +347,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
           const started = Date.now();
           const result = await runCancellable(req, body.id, {
-            op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true,
+            op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true, origins: canSwitch,
             write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
           }, canKill);
           if (history && String(body.sql ?? "").trim()) {
@@ -325,14 +372,15 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           return json({ cancelled: true });
         }
 
-        // Cells edited in the grid. Like /run: a preview unless `commit` is set.
+        // Cells edited, and rows added or deleted, in the grid. Like /run: a preview unless `commit` is set.
         if (method === "POST" && route === "/edit") {
           const body = await readJson(req);
           const wrong = wrongDb(conn, body.db);
           if (wrong) return wrong;
           srv.timeout(req, 0);
           return send(await runJob({
-            op: "edit", dbPath: conn.dbPath, table: body.table, key: body.key, edits: body.edits,
+            op: "edit", dbPath: conn.dbPath, table: body.table, key: body.key,
+            edits: body.edits, deletes: body.deletes, inserts: body.inserts,
             commit: body.commit === true, write: conn.sqlite.canWrite && canWrite(req), who: whoOf(req),
           }));
         }
@@ -438,5 +486,8 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
       return json({ error: "not found" }, 404);
     },
   });
+  server.closeDialog = () => choosing?.abort();
+  // Ask the app's window to close, when the app is stopped some other way.
+  server.closePages = () => { for (const ws of pages) ws.send("close"); };
   return server;
 }

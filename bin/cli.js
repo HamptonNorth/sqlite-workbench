@@ -11,14 +11,21 @@ import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
 import { VERSION } from "../src/server/version.js";
+import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
+import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
+import { canShowDialogs, chooseDatabase, showError } from "../src/app/dialogs.js";
 
 const USAGE = `sqlite-workbench <db.sqlite> [options]
 
   <db.sqlite>          path to the SQLite database file (required)
 
 Options:
-  --write              enable editing (default: read-only)
-  --port <n>           port to listen on (default: 9999)
+  --app                open in a window of its own (Linux; needs Brave, Chrome, Chromium
+                       or Edge). Without a database, opens the last one, or asks
+                       if there is none. Stops when the window closes
+  --write              start with editing on (default: read-only). You can also switch
+                       in the page, unless --host or --allow-host lets others in
+  --port <n>           port to listen on (default: 9999; any free one with --app)
   --host <addr>        address to bind (default: 127.0.0.1; use 0.0.0.0 to expose)
   --base <path>        API base path (default: /api)
   --data-dir <path>    databases the UI may switch to (default: the DB's folder)
@@ -40,11 +47,15 @@ Options:
 Examples:
   sqlite-workbench ./app.db
   sqlite-workbench ./app.db --write
+  sqlite-workbench --app ./app.db
   sqlite-workbench ./app.db --port 8080 --host 127.0.0.1
 `;
 
-function die(msg, code = 1) {
+// Started from the menu there is no terminal to print an error in, so show a dialog.
+const inWindow = process.argv.includes("--app");
+async function die(msg, code = 1) {
   console.error(msg);
+  if (inWindow && !process.stderr.isTTY) await showError(msg.split("\n\n")[0]).catch(() => {});
   process.exit(code);
 }
 
@@ -53,6 +64,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: {
+      app: { type: "boolean", default: false },
       write: { type: "boolean", default: false },
       port: { type: "string" },
       host: { type: "string" },
@@ -69,7 +81,7 @@ try {
     },
   });
 } catch (e) {
-  die(`${e.message}\n\n${USAGE}`);
+  await die(`${e.message}\n\n${USAGE}`);
 }
 
 const { values, positionals } = parsed;
@@ -84,30 +96,39 @@ if (values.help) {
   process.exit(0);
 }
 
-if (positionals.length === 0) die(`error: no database file given\n\n${USAGE}`);
-if (positionals.length > 1) die(`error: expected one database file, got ${positionals.length}\n\n${USAGE}`);
+if (values.app) {
+  if (process.platform !== "linux") await die("error: --app is for Linux only. Run without it and open the address in your browser");
+  if (values.host) await die("error: --app can't be combined with --host");
+  if (positionals.length === 0) {
+    const file = lastDatabase() ?? await chooseDatabase().catch((e) => die(`error: ${e.message}`));
+    if (!file) process.exit(0); // cancelled
+    positionals.push(file);
+  }
+}
+if (positionals.length === 0) await die(`error: no database file given\n\n${USAGE}`);
+if (positionals.length > 1) await die(`error: expected one database file, got ${positionals.length}\n\n${USAGE}`);
 
 const dbPath = resolve(positionals[0]);
 
 // Fail early and clearly if the file can't be used.
 try {
   const st = statSync(dbPath);
-  if (!st.isFile()) die(`error: not a file: ${dbPath}`);
+  if (!st.isFile()) await die(`error: not a file: ${dbPath}`);
 } catch {
-  die(`error: database file not found: ${dbPath}`);
+  await die(`error: database file not found: ${dbPath}`);
 }
 try {
   // The workbench must READ and WRITE the file (snapshots, WAL, edits), so check
   // for both even in read-only mode - a read-only DB can't be snapshotted safely.
   accessSync(dbPath, constants.R_OK);
 } catch {
-  die(`error: cannot read database file (check permissions): ${dbPath}`);
+  await die(`error: cannot read database file (check permissions): ${dbPath}`);
 }
 
-const port = values.port ? Number(values.port) : 9999;
-if (!Number.isInteger(port) || port < 1 || port > 65535) die(`error: invalid --port: ${values.port}`);
+const port = values.port ? Number(values.port) : values.app ? 0 : 9999; // 0 = any free port
+if (!Number.isInteger(port) || port < (values.app ? 0 : 1) || port > 65535) await die(`error: invalid --port: ${values.port}`);
 const queryTimeout = values["query-timeout"] === undefined ? 30 : Number(values["query-timeout"]);
-if (!(queryTimeout >= 0 && queryTimeout <= 86400)) die(`error: invalid --query-timeout: ${values["query-timeout"]}`);
+if (!(queryTimeout >= 0 && queryTimeout <= 86400)) await die(`error: invalid --query-timeout: ${values["query-timeout"]}`);
 const host = values.host || "127.0.0.1";
 const base = values.base || "/api";
 // Databases the UI may switch to. Default: the folder of the DB we opened (which
@@ -118,13 +139,13 @@ const dataDir = values["data-dir"] ? resolve(values["data-dir"]) : dirname(dbPat
 // one database. The server can swap it at runtime (POST /connect) to switch DBs.
 // Audit/snippets live in .workbench/<db>.sqlite, never the target schema (unless
 // --snippets-in-db). Lazy: no sidecar file appears until first write/snippet.
-function makeConnection(p) {
+function makeConnection(p, { write = values.write, setWal = false } = {}) {
   const cp = resolve(p);
   const moved = migrateLegacySidecar(cp);
   if (moved) console.log(`[workbench] moved sidecar out of the db-name glob: ${moved} -> ${sidecarPath(cp)}`);
   return {
     dbPath: cp,
-    sqlite: openSqlite({ dbPath: cp, write: values.write, setWal: values["set-wal"] }),
+    sqlite: openSqlite({ dbPath: cp, write, setWal }),
     sidecar: openSidecar(cp, { snippetsInDb: values["snippets-in-db"] }),
     close() {
       try { this.sqlite.close(); } catch { /* ignore */ }
@@ -135,14 +156,22 @@ function makeConnection(p) {
 
 let connection;
 try {
-  connection = makeConnection(dbPath);
+  connection = makeConnection(dbPath, { setWal: values["set-wal"] }); // this database only, not others opened later
 } catch (e) {
-  die(`error: could not open database: ${e.message}`);
+  await die(`error: could not open database: ${e.message}`);
 }
 const sqlite = connection.sqlite; // for the banner below
 
+let pages = 0; // open in the app window
+// On your own computer the page can switch to read/write and open any database.
+// Not once other people may be using it, through the network or a proxy.
+const personal = ["127.0.0.1", "localhost", "::1"].includes(host) && !values["allow-host"].length;
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"] });
+  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"],
+  onPages: values.app ? (n) => { pages = n; } : undefined,
+  onSwitch: values.app ? rememberDatabase : undefined,
+  canSwitch: personal, chooseFile: personal && canShowDialogs() ? chooseDatabase : undefined });
+if (values.app) rememberDatabase(dbPath);
 
 // ---- friendly startup banner ----
 let tableCount = null;
@@ -150,7 +179,7 @@ try { tableCount = sqlite.listTables().length; } catch { /* leave unknown */ }
 
 const dbName = basename(dbPath);
 const tablesNote = tableCount == null ? "" : `  (${tableCount} ${tableCount === 1 ? "table" : "tables"})`;
-const mode = values.write ? "read / write  (editing enabled)" : "read-only  (use --write to enable editing)";
+const mode = values.write ? "read / write  (editing enabled)" : personal ? "read-only  (switch to editing in the page, or start with --write)" : "read-only  (use --write to enable editing)";
 // 0.0.0.0 isn't clickable/browsable; point the user at localhost but flag it.
 const browseHost = host === "0.0.0.0" ? "localhost" : host;
 const url = `http://${browseHost}:${server.port}`;
@@ -176,10 +205,20 @@ console.log("");
 console.log(`  Press Ctrl+C to stop.`);
 console.log("");
 
-function shutdown() {
+async function shutdown() {
+  server.closeDialog();
+  if (pages) { server.closePages(); await Bun.sleep(200); } // let the message out
   try { server.stop(); } catch { /* ignore */ }
   try { connection.close(); } catch { /* ignore */ }
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+if (values.app) {
+  let browser;
+  try { browser = openWindow(`${url}${APP_PATH}`); }
+  catch (e) { await die(`error: ${e.message}`); }
+  if (!(await windowClosed(browser, () => pages))) await die("error: the browser closed before the workbench could open");
+  shutdown();
+}

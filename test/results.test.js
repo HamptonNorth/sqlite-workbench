@@ -56,7 +56,7 @@ describe("the autocomplete catalog", () => {
   it("describes columns, keys, and this SQLite's own functions and pragmas", () => {
     const { tables, functions, pragmas, tableFunctions } = handleCatalog(db).body;
     expect(tables.b).toEqual({ type: "table", columns: [
-      { name: "id", type: "INTEGER", pk: true },
+      { auto: true, name: "id", type: "INTEGER", pk: true },
       { name: "a_id", type: "INTEGER", fk: { table: "a", column: "id" } },
       { name: "name", type: "TEXT" },
     ], foreignKeys: [{ table: "a", from: ["a_id"], to: ["id"] }] });

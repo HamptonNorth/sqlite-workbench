@@ -94,7 +94,7 @@ export function handleCatalog(sqlite) {
   // table_xinfo rather than table_info, which leaves out generated columns
   // (hidden = 1 is a virtual table's internal column; those stay out).
   const columns = ro.query(`
-    SELECT m.name AS tbl, m.type AS kind, p.name, p.type, p.pk, p.hidden
+    SELECT m.name AS tbl, m.type AS kind, p.name, p.type, p.pk, p.hidden, p."notnull" AS required, p.dflt_value AS dflt
     FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p
     WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%' AND p.hidden <> 1
     ORDER BY m.name, p.cid
@@ -110,12 +110,21 @@ export function handleCatalog(sqlite) {
   // a table the user can't see listed.
   const visible = new Set(sqlite.listTables().map((t) => t.name));
   const tables = {}, primary = {};
-  for (const { tbl, kind, name, type, pk, hidden } of columns) {
+  for (const { tbl, kind, name, type, pk, hidden, required, dflt } of columns) {
     if (!visible.has(tbl)) continue;
     const col = { name, type };
     if (pk) { col.pk = true; (primary[tbl.toLowerCase()] ??= [])[pk - 1] = name; }
     if (hidden) col.generated = true;   // SQLite computes it; can't be written
+    if (required) col.notnull = true;
+    if (dflt !== null) col.dflt = dflt;
     (tables[tbl] ??= { type: kind, columns: [] }).columns.push(col);
+  }
+
+  // A lone INTEGER PRIMARY KEY is the rowid, which SQLite numbers by itself.
+  const bare = new Set(ro.query("SELECT name FROM pragma_table_list WHERE schema = 'main' AND wr").all().map((t) => t.name));
+  for (const [name, t] of Object.entries(tables)) {
+    const pk = t.columns.filter((c) => c.pk);
+    if (t.type === "table" && pk.length === 1 && /^integer$/i.test(pk[0].type) && !bare.has(name)) pk[0].auto = true;
   }
 
   // Foreign keys, whole: a key can span several columns. One declared without
@@ -262,7 +271,7 @@ export function handleExport(sqlite, { sql, format } = {}) {
 //             report what it WOULD have changed. true actually persists it.
 //   who     - identity for the audit trail (from the auth policy; Slice 6).
 //   onExecute - audit sink, called for every executed statement.
-export function handleRun(sqlite, { sql, commit = false, canWrite = false, who = null, onExecute } = {}) {
+export function handleRun(sqlite, { sql, commit = false, canWrite = false, origins = canWrite, who = null, onExecute } = {}) {
   const text = String(sql ?? "").trim();
   if (!text) return { status: 400, body: { error: "no SQL supplied" } };
 
@@ -276,9 +285,9 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, who =
   catch (e) { return { status: 400, body: { error: e.message } }; }
   if (read) {
     const result = runRead(sqlite, text);
-    // For someone who may edit: where each column came from, so the grid can tell
+    // For someone who may edit, or switch to editing: where each column came from, so the grid can tell
     // which cells stand for something in a table.
-    if (canWrite && result.status === 200) {
+    if (origins && result.status === 200) {
       try { result.body.origins = sqlite.origins(text); } catch { /* then it's just not editable */ }
     }
     return result;
@@ -395,13 +404,15 @@ function wrote({ changes, sideChanges, snapshot }, { sql, commit, who, onExecute
 
 const READ_ONLY = { status: 403, body: { error: "Your access is read-only.", code: "read_only" } };
 
-// ---- POST /edit ----  cells edited in the results grid.
-// { table, key, edits: [{ key: [values], set: [[column, was, now], ...] }], commit? }
+// ---- POST /edit ----  cells edited, and rows added and deleted, in the results grid.
+// { table, key, edits: [{ key: [values], set: [[column, was, now], ...] }],
+//   deletes: [{ key: [values], was: [[column, value], ...] }], inserts: [[[column, value], ...]], commit? }
 //   key - the column(s) that identify a row: the primary key, or ["rowid"] for a
 //         table without one.
-// One UPDATE per row, all or nothing. Each must still find the values that were
-// on screen, so a change the app made in the meantime is never overwritten.
-export function handleEdit(sqlite, { table, key, edits, commit = false, canWrite = false, who = null, onExecute } = {}) {
+// One statement per row, all or nothing. An UPDATE or DELETE must still find the
+// values that were on screen, so a change the app made in the meantime is never
+// lost. Deletes come before inserts, so a code can be deleted and added afresh.
+export function handleEdit(sqlite, { table, key, edits = [], deletes = [], inserts = [], commit = false, canWrite = false, who = null, onExecute } = {}) {
   if (!canWrite) return READ_ONLY;
   const started = Date.now();
   const bad = (error, status = 400) => ({ status, body: { error } });
@@ -415,40 +426,72 @@ export function handleEdit(sqlite, { table, key, edits, commit = false, canWrite
   if (!wanted || !Array.isArray(key) || JSON.stringify([...key].sort()) !== JSON.stringify(wanted)) {
     return bad("Rows can only be edited by their primary key.");
   }
-  if (!Array.isArray(edits) || !edits.length) return bad("Nothing to change.");
+  if (![edits, deletes, inserts].every(Array.isArray)) return bad("Bad edit.");
+  if (!edits.length && !deletes.length && !inserts.length) return bad("Nothing to change.");
 
   // Values are bound, not written into the SQL; the text is for people to read.
-  let updates;
+  const writable = (list) => { for (const [c] of list) if (!columns.has(c) || columns.get(c).hidden) throw new Error(`${c} can't be edited.`); };
+  // Byte for byte, or a NOCASE column would miss a change of capitals.
+  const still = (values, was, lit) => [...key.map((c, i) => `${quoteIdent(c)} IS ${lit(values[i])}`),
+    ...was.map(([c, v]) => `${quoteIdent(c)}${typeof v === "string" ? " COLLATE BINARY" : ""} IS ${lit(v)}`)].join(" AND ");
+  const hasKey = (e) => { if (!Array.isArray(e?.key) || e.key.length !== key.length) throw new Error("Bad edit."); };
+  let updates, removals, additions;
   try {
     updates = edits.map((e) => {
-      if (!Array.isArray(e.key) || e.key.length !== key.length || !Array.isArray(e.set) || !e.set.length) throw new Error("Bad edit.");
-      for (const [c] of e.set) if (!columns.has(c) || columns.get(c).hidden) throw new Error(`${c} can't be edited.`);
+      hasKey(e);
+      if (!Array.isArray(e.set) || !e.set.length) throw new Error("Bad edit.");
+      writable(e.set);
       const write = (lit) => `UPDATE ${quoteIdent(table)} SET ${e.set.map(([c, , now]) => `${quoteIdent(c)} = ${lit(now)}`).join(", ")} WHERE ` +
-        [...key.map((c, i) => `${quoteIdent(c)} IS ${lit(e.key[i])}`),
-          // Byte for byte, or a NOCASE column would miss a change of capitals.
-          ...e.set.map(([c, was]) => `${quoteIdent(c)}${typeof was === "string" ? " COLLATE BINARY" : ""} IS ${lit(was)}`)].join(" AND ");
+        still(e.key, e.set, lit);
       return {
         text: write(sqlLiteral), sql: write(() => "?"), name: key.map((c, i) => `${c} ${sqlLiteral(e.key[i])}`).join(", "),
         values: [...e.set.map((s) => s[2]), ...e.key, ...e.set.map((s) => s[1])].map(decodeValue),
       };
     });
+    removals = deletes.map((d) => {
+      hasKey(d);
+      if (!Array.isArray(d.was)) throw new Error("Bad edit.");
+      writable(d.was);
+      const write = (lit) => `DELETE FROM ${quoteIdent(table)} WHERE ${still(d.key, d.was, lit)}`;
+      return {
+        text: write(sqlLiteral), sql: write(() => "?"), name: key.map((c, i) => `${c} ${sqlLiteral(d.key[i])}`).join(", "),
+        values: [...d.key, ...d.was.map((w) => w[1])].map(decodeValue),
+      };
+    });
+    additions = inserts.map((row) => {
+      if (!Array.isArray(row)) throw new Error("Bad edit.");
+      if (!row.length) throw new Error("A new row is still empty. Fill it in, or remove it.");
+      writable(row);
+      const write = (lit) => `INSERT INTO ${quoteIdent(table)} (${row.map(([c]) => quoteIdent(c)).join(", ")}) VALUES (${row.map(([, v]) => lit(v)).join(", ")})`;
+      return {
+        text: write(sqlLiteral), values: row.map(([, v]) => decodeValue(v)),
+        sql: `${write(() => "?")} RETURNING ${key.map((c) => `CAST(${quoteIdent(c)} AS TEXT)`).join(", ")}`,
+      };
+    });
   } catch (e) { return bad(e.message); }
 
   const done = inTransaction(sqlite, commit, (db) => {
-    for (const u of updates) {
+    for (const u of [...updates, ...removals]) {
       const stmt = db.prepare(u.sql);
       try { stmt.run(...u.values); } finally { stmt.finalize(); }
       const n = db.query("SELECT changes() AS n").get().n;
       if (n === 1) continue;
       throw new Error(n === 0
-        ? `Nothing was saved: the row with ${u.name} isn't as it was when you loaded it. It has been changed or deleted since, or a trigger refused the edit. Run the query again to see it as it is now.`
+        ? `Nothing was saved: the row with ${u.name} isn't as it was when you loaded it. It has been changed or deleted since, or a trigger refused the change. Run the query again to see it as it is now.`
         : `Nothing was saved: ${n} rows have ${u.name}, so it isn't clear which one you meant.`);
     }
-    return { own: updates.length };
+    const added = additions.map((a) => {
+      const stmt = db.prepare(a.sql);
+      let rows;
+      try { rows = stmt.values(...a.values); } finally { stmt.finalize(); }
+      if (rows.length !== 1) throw new Error("Nothing was saved: a trigger refused a new row.");
+      return rows[0];
+    });
+    return { own: updates.length + removals.length + additions.length, added };
   });
   if (done.failed) return done.failed;
-  const statements = updates.map((u) => `${u.text};`);
-  return wrote(done, { sql: statements.join("\n"), commit, who, onExecute, started, extra: { statements } });
+  const statements = [...updates, ...removals, ...additions].map((u) => `${u.text};`);
+  return wrote(done, { sql: statements.join("\n"), commit, who, onExecute, started, extra: { statements, added: done.result.added } });
 }
 
 // ---- POST /explain ----  SQLite's plan for a statement, which isn't run.

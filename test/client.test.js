@@ -497,3 +497,14 @@ test("Tab goes from box to box in a new row, past what can't be typed", async ()
   try { button("Make read-only").click(); await settle(); } finally { delete globalThis.confirm; }
   expect([el._unsaved, g.querySelectorAll("tr[data-r]").length]).toEqual([0, 1]);
 });
+
+test("About shows the version, build date and details", async () => {
+  const { $, button, settle } = await mount({
+    "/about": () => answer({ version: "0.0.5", built: "2026-01-02T12:00:00.000Z", commit: "abc1234", details: [["SQLite", "3.50.0"]] }),
+  });
+  button("About").click(); await settle();
+  const text = [...$(".about").children].map((e) => e.textContent);
+  expect(text.slice(0, 8)).toEqual(["Version", "0.0.5", "Build date", expect.stringContaining("2 January 2026"), "Commit", "abc1234", "SQLite", "3.50.0"]);
+  button("Close").click(); await settle();
+  expect($(".about")).toBeNull();
+});

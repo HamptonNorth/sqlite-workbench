@@ -13,6 +13,7 @@ import {
 import { loadProjects, getProject } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
+import { about } from "./about.js";
 import { clientFiles } from "./client-assets.js";
 import { refuse } from "./guard.js";
 import { runJob } from "./exec.js";
@@ -140,13 +141,14 @@ async function readJson(req) {
  *   shows a file dialog, so the page can open any database. The page never sends
  *   a path itself: only the person at the computer can pick one.
  * @param {(path: string) => void} [opts.onSwitch] told when another database is opened
+ * @param {string} [opts.options] how it was started, for the About box
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
  * @param {(count: number) => void} [opts.onPages] told how many pages are open,
  *   each time that changes. For the app, which quits when its window closes.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  history = false, queryTimeoutMs = 30_000, allowHosts = [], onPages, canSwitch = false, chooseFile, onSwitch } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [], onPages, canSwitch = false, chooseFile, onSwitch, options = "" } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
@@ -230,6 +232,10 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         }
 
         if (!canRead(req)) return json({ error: "forbidden" }, 403);
+
+        if (method === "GET" && route === "/about") {
+          return json(about(conn.sqlite, { app: !!onPages, options, url: url.origin }));
+        }
 
         // Held open by the page for as long as the app's window is.
         if (route === "/window" && onPages) {

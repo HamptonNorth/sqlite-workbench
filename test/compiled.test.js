@@ -60,6 +60,17 @@ describe.skipIf(process.platform !== "linux")("compiled app", () => {
     expect((await script.text()).length).toBeGreaterThan(100_000);
   });
 
+  test("knows its version, build date and commit", async () => {
+    const { version } = await Bun.file(join(ROOT, "package.json")).json();
+    const today = new Date().toISOString().slice(0, 10);
+    expect(Bun.spawnSync([APP, "--version"], { env }).stdout.toString()).toStartWith(`sqlite-workbench ${version} (built ${today}, `);
+    const { api } = await start([db, "--port", "18985", "--history"]);
+    const about = await api("/about"), details = Object.fromEntries(about.details);
+    expect(about).toMatchObject({ version, built: expect.stringContaining(today), commit: expect.stringMatching(/^([0-9a-f]{7,}\+?|unknown)$/) });
+    expect(details).toMatchObject({ "Running as": "compiled app, in a browser", Program: APP, Options: "--port --history", Database: db, Mode: "read-only", "Journal mode": "wal" });
+    expect(details.SQLite).toMatch(/^3\./);
+  });
+
   test("read-only: reads, exports and explains, and refuses a write", async () => {
     const { api } = await start([db, "--port", "18982", "--query-timeout", "1"]);
     expect((await api("/run", { sql: "SELECT * FROM t" })).rows).toEqual([[1, "one"], [2, "two"]]);

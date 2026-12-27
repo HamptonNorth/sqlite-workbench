@@ -139,6 +139,7 @@ class SqlWorkbench extends LitElement {
     _version:  { state: true },   // server version string, for the header
     _job:      { state: true },   // { id, slow, cancelling } the run or export under way | null
     _review:   { state: true },   // { body, changes, r } edits previewed, about to be committed | null
+    _about:    { state: true },   // what the About box shows | null
     _plan:     { state: true },   // { steps, sql } the query plan on show | null
     _snaps:    { state: true },   // { list, open, diff, error } the snapshots window | null
     _history:  { state: true },   // { entries, search } while its window is open | null
@@ -187,7 +188,7 @@ class SqlWorkbench extends LitElement {
     this._job = null;
     this._history = null;
     this._review = null;
-    this._plan = null;
+    this._plan = this._about = null;
     this._snaps = null;
     this._serverHistory = false;  // set from /capabilities: --history
     this._gridViews = new Map(); // tab id -> how its grid is sorted, filtered and sized
@@ -208,7 +209,7 @@ class SqlWorkbench extends LitElement {
       if (e.key !== "Escape") return;
       if (this._cellView) this._cellView = null;
       else if (this._busy) return;                 // a commit or restore is under way
-      else this._review = this._plan = this._snaps = this._history = null;
+      else this._review = this._about = this._plan = this._snaps = this._history = null;
     };
     window.addEventListener("keydown", this._onEscape);
     // Closing the browser tab doesn't reliably run disconnectedCallback, and a
@@ -777,6 +778,31 @@ class SqlWorkbench extends LitElement {
       </div>`;
   }
 
+  // ---- about ------------------------------------------------------------------
+  async _openAbout() {
+    this._error = "";
+    try {
+      const a = await this._get("/about");
+      const built = a.built ? new Date(a.built).toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" }) : "not built: running from source";
+      this._about = [["Version", a.version], ["Build date", built], ...(a.commit ? [["Commit", a.commit]] : []),
+        ...a.details, ["Browser", navigator.userAgent], ["Window", `${window.innerWidth} × ${window.innerHeight}, scale ${window.devicePixelRatio}`]];
+    } catch (e) { this._error = e.message; }
+  }
+  _renderAbout() {
+    const rows = this._about;
+    if (!rows) return "";
+    const close = () => { this._about = null; };
+    return html`
+      <div class="modal" @click=${close}>
+        <div class="dialog wide" role="dialog" aria-label="About" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead"><h3>SQLite Workbench</h3><span class="spacer"></span>
+            <button class="link" title="Copies everything below. It includes file paths" @click=${(e) => this._copy(rows.map((r) => r.join(": ")).join("\n"), e)}>Copy details</button>
+            <button class="link" @click=${close}>Close</button></div>
+          <dl class="about">${rows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
+        </div>
+      </div>`;
+  }
+
   // ---- snapshots --------------------------------------------------------------
   async _openSnapshots() {
     this._error = ""; this._notice = "";
@@ -991,7 +1017,7 @@ class SqlWorkbench extends LitElement {
       <section class="wb" style=${this._availH ? `height:${this._availH}px` : ""}>
         <div class="head">
           <h1>SQL workbench</h1>
-          ${this._version ? html`<span class="version" title="sqlite-workbench version">v${this._version}</span>` : ""}
+          ${this._version ? html`<button class="version" title="About: version, build date and details for looking into a problem" @click=${() => this._openAbout()}>v${this._version}</button>` : ""}
           <span class="badge ${this._canWrite ? "rw" : "ro"}">${this._canWrite ? "read / write" : "read-only"}</span>
           ${this._canSwitch ? html`<button class="link small" ?disabled=${this._busy} @click=${() => this._switchMode()}
             title=${this._canWrite ? "Go back to a connection that can't change anything" : "Allow changes to this database"}>${this._canWrite ? "Make read-only" : "Allow editing"}</button>` : ""}
@@ -1003,6 +1029,7 @@ class SqlWorkbench extends LitElement {
             @click=${() => this._openSnapshots()}>Snapshots</button>` : ""}
           <button class="link" title="Download a Markdown document of selected tables' CREATE statements"
             @click=${() => this._openSchemaDoc()}>Document schema</button>
+          <button class="link" @click=${() => this._openAbout()}>About</button>
         </div>
 
         ${this._error ? html`<div class="banner err">${this._error}</div>` : ""}
@@ -1094,6 +1121,7 @@ class SqlWorkbench extends LitElement {
         ${this._renderHistory()}
         ${this._renderReview()}
         ${this._renderPlan()}
+        ${this._renderAbout()}
         ${this._renderSnapshots()}
         ${this._renderSchemaDoc()}
         ${this._renderProjectInfo()}
@@ -1366,7 +1394,11 @@ class SqlWorkbench extends LitElement {
 
     .head { display: flex; align-items: baseline; gap: 12px; }
     .head h1 { font-size: 18px; font-weight: 600; margin: 0; }
-    .version { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
+    .about { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; padding: 12px; overflow: auto; font-size: 13px; }
+    .about dt { color: var(--muted); }
+    .about dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+    .version:hover { color: var(--ink); text-decoration: underline dotted; }
+    .version { border: 0; padding: 0; background: none; cursor: pointer; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
     .badge { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid; }
     .badge.ro { background: #f3f4f6; color: var(--muted); border-color: var(--border-strong); }
     .badge.rw { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-border); }

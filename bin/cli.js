@@ -10,7 +10,7 @@ import { resolve, basename, dirname } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
-import { VERSION } from "../src/server/version.js";
+import { BUILD, VERSION } from "../src/server/version.js";
 import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
 import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
 import { canShowDialogs, chooseDatabase, showError } from "../src/app/dialogs.js";
@@ -87,7 +87,7 @@ try {
 const { values, positionals } = parsed;
 
 if (values.version) {
-  console.log(`sqlite-workbench ${VERSION}`);
+  console.log(`sqlite-workbench ${VERSION}${BUILD ? ` (built ${BUILD.date.slice(0, 10)}, ${BUILD.commit})` : ""}`);
   process.exit(0);
 }
 
@@ -169,6 +169,7 @@ const personal = ["127.0.0.1", "localhost", "::1"].includes(host) && !values["al
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
   persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"],
   onPages: values.app ? (n) => { pages = n; } : undefined,
+  options: process.argv.slice(2).filter((a) => a.startsWith("-")).join(" ") || "none",
   onSwitch: values.app ? rememberDatabase : undefined,
   canSwitch: personal, chooseFile: personal && canShowDialogs() ? chooseDatabase : undefined });
 if (values.app) rememberDatabase(dbPath);

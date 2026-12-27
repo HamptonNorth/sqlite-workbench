@@ -180,6 +180,8 @@ Options:
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
   statements, named after the database and headed with its full path.
+- **About** (or click the version number): version, build date, commit, SQLite version,
+  file locations and more, to copy when looking into a problem.
 - **Snippets**: saved queries, **per database**, shared across users, owner-only
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or

@@ -5,7 +5,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -38,6 +38,30 @@ function killedService(path) {
   Bun.spawnSync([process.execPath, "-e", code, path]);
   expect(existsSync(`${path}-wal`)).toBe(true);
 }
+
+// A rollback-journal database whose writer was killed in the middle of a large
+// transaction: half-written pages in the main file, the originals in -journal.
+function killedMidWrite(path) {
+  const code = `
+    import { Database } from "bun:sqlite";
+    const d = new Database(process.argv[1]);
+    d.run("CREATE TABLE t (v TEXT)");
+    d.run("INSERT INTO t VALUES ('base')");
+    d.run("CREATE TABLE big (n INTEGER PRIMARY KEY, x TEXT)");
+    d.run("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000) INSERT INTO big SELECT n, printf('%0500d', 0) FROM s");
+    d.run("PRAGMA cache_size = 5");
+    d.run("BEGIN");
+    d.run("UPDATE t SET v = 'uncommitted'");
+    d.run("UPDATE big SET x = printf('%0500d', 1)");
+    process.kill(process.pid, "SIGKILL");`;
+  Bun.spawnSync([process.execPath, "-e", code, path]);
+  expect(statSync(`${path}-journal`).size).toBeGreaterThan(0);
+}
+
+const halfWritten = (path) => {
+  const d = new Database(path);
+  try { return d.query("SELECT count(*) AS n FROM big WHERE x LIKE '%1'").get().n; } finally { d.close(); }
+};
 
 // Stands in for the workbench: commits one row and dies without checkpointing,
 // so the edit itself is only in the local copy's -wal.
@@ -113,6 +137,48 @@ for (const [name, edit] of Object.entries(flows)) {
         expect(existsSync(join(dir, "sudo.log"))).toBe(sudo);
       });
     }
+
+    for (const sudo of [false, true]) {
+      test(`rolls back a transaction cut short by a kill${sudo ? " (sudo)" : ""}`, async () => {
+        killedMidWrite(live);
+        register({ sudo });
+        const { code, out } = await edit();
+        expect(out).toContain("Done");
+        expect(code).toBe(0);
+        expect(existsSync(`${live}-journal`)).toBe(false);
+        expect(rows(live)).toEqual(["base", "edited"]);
+        expect(halfWritten(live)).toBe(0);
+        const backup = join(server, readdirSync(server).find((f) => f.includes(".bak-") && !f.endsWith("-journal")));
+        expect(rows(backup)).toEqual(["base"]);
+        expect(halfWritten(backup)).toBe(0);
+      });
+    }
+
+    test("accepts the spent journal that journal_mode = PERSIST leaves", async () => {
+      const d = new Database(live);
+      d.run("PRAGMA journal_mode = PERSIST");
+      d.run("CREATE TABLE t (v TEXT)");
+      d.run("INSERT INTO t VALUES ('base')");
+      d.close();
+      expect(statSync(`${live}-journal`).size).toBeGreaterThan(0);
+      register();
+      expect((await edit()).code).toBe(0);
+      expect(rows(live)).toEqual(["base", "edited"]);
+    });
+
+    // Such a journal ends with the super-journal's name, length, checksum and
+    // the journal magic. Without that file SQLite drops the journal unread.
+    test("stops at a journal shared with other attached databases", async () => {
+      killedMidWrite(live);
+      appendFileSync(`${live}-journal`, Buffer.from("d9d505f920a163d7", "hex"));
+      const before = readFileSync(live);
+      register();
+      const { code, out } = await edit();
+      expect(code).not.toBe(0);
+      expect(out).toContain("more than one database");
+      expect(readFileSync(live).equals(before)).toBe(true);
+      expect(existsSync(`${live}-journal`)).toBe(true);
+    });
 
     test("still works when the service stopped cleanly", async () => {
       killedService(live);

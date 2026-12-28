@@ -102,7 +102,9 @@ when you're done.
 
 _Alternative (live data):_ run the workbench on the server itself
 (`--host 127.0.0.1`) and SSH-tunnel the port:
-`ssh -L 9999:127.0.0.1:9999 host`. This needs the tool present on the server —
+`ssh -L 9999:127.0.0.1:9999 host`. Add `--token`, and open the full address it prints,
+so that other accounts on that server can't use it. (Started from an SSH login, that is
+already the default.) This needs the tool present on the server —
 easiest as the compiled single binary. The download-a-copy flow above needs
 nothing installed remotely and is usually enough.
 

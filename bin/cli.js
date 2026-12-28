@@ -10,6 +10,7 @@ import { resolve, basename, dirname } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
+import { newToken } from "../src/server/guard.js";
 import { BUILD, VERSION } from "../src/server/version.js";
 import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
 import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
@@ -41,6 +42,9 @@ Options:
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
                        behind a reverse proxy (repeatable; localhost and IP
                        addresses always work)
+  --token              refuse anyone without the secret in the printed address, for a
+                       server that other people can log in to. On by itself when
+                       started over SSH; --no-token turns that off
   -v, --version        show version and exit
   -h, --help           show this help
 
@@ -76,6 +80,8 @@ try {
       history: { type: "boolean", default: false },
       "query-timeout": { type: "string" },
       "allow-host": { type: "string", multiple: true, default: [] },
+      token: { type: "boolean" },
+      "no-token": { type: "boolean", default: false },
       version: { type: "boolean", short: "v", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -99,12 +105,15 @@ if (values.help) {
 if (values.app) {
   if (process.platform !== "linux") await die("error: --app is for Linux only. Run without it and open the address in your browser");
   if (values.host) await die("error: --app can't be combined with --host");
+  // The address is an argument of the browser's, and every account can read those.
+  if (values.token) await die("error: --app can't be combined with --token");
   if (positionals.length === 0) {
     const file = lastDatabase() ?? await chooseDatabase().catch((e) => die(`error: ${e.message}`));
     if (!file) process.exit(0); // cancelled
     positionals.push(file);
   }
 }
+if (values.token && values["no-token"]) await die("error: --token can't be combined with --no-token");
 if (positionals.length === 0) await die(`error: no database file given\n\n${USAGE}`);
 if (positionals.length > 1) await die(`error: expected one database file, got ${positionals.length}\n\n${USAGE}`);
 
@@ -162,12 +171,16 @@ try {
 }
 const sqlite = connection.sqlite; // for the banner below
 
+// Started over SSH means this is probably a server with other accounts on it, and any
+// of them can reach 127.0.0.1. Made here and only printed: arguments aren't private.
+const token = values.token || (process.env.SSH_CONNECTION && !values.app && !values["no-token"]) ? newToken() : undefined;
+
 let pages = 0; // open in the app window
 // On your own computer the page can switch to read/write and open any database.
 // Not once other people may be using it, through the network or a proxy.
 const personal = ["127.0.0.1", "localhost", "::1"].includes(host) && !values["allow-host"].length;
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"],
+  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"], token,
   onPages: values.app ? (n) => { pages = n; } : undefined,
   options: process.argv.slice(2).filter((a) => a.startsWith("-")).join(" ") || "none",
   onSwitch: values.app ? rememberDatabase : undefined,
@@ -192,7 +205,10 @@ console.log(`  ✓ Connected to ${dbName}${tablesNote}`);
 console.log(`    ${dbPath}`);
 console.log("");
 console.log(`  Mode   ${mode}`);
-console.log(`  Open   ${url}   ← open this in your browser`);
+console.log(`  Open   ${url}${token ? `/#token=${token}` : ""}   ← open this in your browser`);
+if (token) {
+  console.log(`  Note   only this full address works; anyone who has it can use the workbench`);
+}
 if (host === "0.0.0.0") {
   console.log(`  Note   ⚠ exposed on ALL interfaces (0.0.0.0) — reachable from other machines`);
 }

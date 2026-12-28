@@ -110,6 +110,26 @@ function loadTabState() {
   } catch { return null; }
 }
 
+// The secret this workbench may want (--token). It arrives after the # of the address,
+// which browsers don't send, and is taken out of sight at once. sessionStorage, so a
+// reload keeps it, and each port has its own.
+const TOKEN_KEY = "sqlite-workbench.token";
+let token = null;
+
+function takeToken() {
+  const given = new URLSearchParams(window.location.hash.slice(1)).get("token");
+  if (given) {
+    token = given;
+    try { sessionStorage.setItem(TOKEN_KEY, given); } catch { /* lasts until a reload */ }
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    return true;
+  }
+  try { token ??= sessionStorage.getItem(TOKEN_KEY); } catch { /* none */ }
+  return false;
+}
+
+const withToken = (headers = {}) => (token ? { ...headers, "x-workbench-token": token } : headers);
+
 class SqlWorkbench extends LitElement {
   static properties = {
     _tables:   { state: true },
@@ -198,6 +218,10 @@ class SqlWorkbench extends LitElement {
   async connectedCallback() {
     super.connectedCallback();
     this.base = this.getAttribute("base") || "/api";
+    takeToken();
+    // The address of a restarted workbench, pasted over this page, doesn't load it again.
+    this._onHash = () => { if (takeToken()) window.location.reload(); };
+    window.addEventListener("hashchange", this._onHash);
     await Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
   }
 
@@ -222,6 +246,7 @@ class SqlWorkbench extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    if (this._onHash) window.removeEventListener("hashchange", this._onHash);
     if (this._onResize) window.removeEventListener("resize", this._onResize);
     if (this._onHide) window.removeEventListener("pagehide", this._onHide);
     if (this._onLeave) window.removeEventListener("beforeunload", this._onLeave);
@@ -239,7 +264,7 @@ class SqlWorkbench extends LitElement {
     try {
       fetch(`${this.base}/tab-state`, {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: withToken({ "content-type": "application/json" }),
         body: JSON.stringify({ state: this._tabState() }),
         keepalive: true,
       });
@@ -269,7 +294,7 @@ class SqlWorkbench extends LitElement {
     try {
       await fetch(`${this.base}/tab-state`, {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: withToken({ "content-type": "application/json" }),
         body: JSON.stringify({ state }),
       });
     } catch { /* the session still works from sessionStorage */ }
@@ -316,7 +341,7 @@ class SqlWorkbench extends LitElement {
 
   // ---- API ------------------------------------------------------------------
   async _api(method, path, body) {
-    const init = { method, headers: {}, credentials: "same-origin", cache: "no-store" };
+    const init = { method, headers: withToken(), credentials: "same-origin", cache: "no-store" };
     if (body !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(body); }
     const res = await fetch(this.base + path, init);
     const data = await res.json().catch(() => ({}));

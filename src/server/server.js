@@ -15,7 +15,7 @@ import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
 import { clientFiles } from "./client-assets.js";
-import { refuse } from "./guard.js";
+import { refuse, withoutToken } from "./guard.js";
 import { runJob } from "./exec.js";
 import { historyEntry } from "../shared/history.js";
 
@@ -144,11 +144,13 @@ async function readJson(req) {
  * @param {string} [opts.options] how it was started, for the About box
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
+ * @param {string} [opts.token] secret every API request must carry (see guard.js).
+ *   The page's own files are served without it: they are the same for everyone.
  * @param {(count: number) => void} [opts.onPages] told how many pages are open,
  *   each time that changes. For the app, which quits when its window closes.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  history = false, queryTimeoutMs = 30_000, allowHosts = [], onPages, canSwitch = false, chooseFile, onSwitch, options = "" } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [], token, onPages, canSwitch = false, chooseFile, onSwitch, options = "" } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
@@ -217,6 +219,9 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
 
       // Everything under `base` is the API. canRead gates all of it.
       if (pathname === base || pathname.startsWith(`${base}/`)) {
+        const locked = withoutToken(req, token);
+        if (locked) return json({ error: locked.error, code: locked.code }, locked.status);
+
         const route = pathname.slice(base.length); // e.g. "/tables", "/schema/users"
 
         if (route === "/health") {
@@ -480,8 +485,9 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         } catch (e) {
           console.error(`client bundle failed: ${e?.message ?? e}`);
           // Fall back to the plain server-rendered page so the tool is still
-          // usable (list of tables) even if the bundle can't be built.
-          if (pathname === "/" || pathname === "/index.html") {
+          // usable (list of tables) even if the bundle can't be built. Not when a
+          // secret is needed: this page has data in it, and can't ask for one.
+          if (!token && (pathname === "/" || pathname === "/index.html")) {
             return new Response(landingPage({ sqlite: conn.sqlite }), {
               headers: { "content-type": "text/html; charset=utf-8" },
             });

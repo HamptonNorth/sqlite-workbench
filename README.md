@@ -119,9 +119,23 @@ Options:
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
                        behind a reverse proxy (repeatable; localhost and IP
                        addresses always work)
+  --token              refuse anyone without the secret in the printed address, for a
+                       server that other people can log in to. On by itself when
+                       started over SSH; --no-token turns that off
   -v, --version        show version
   -h, --help           show help
 ```
+
+### On a server other people can log in to
+
+The workbench has no login, and `127.0.0.1` on a server is open to every account on it.
+So when it is started over SSH, or with `--token`, it makes up a secret for that run and
+prints it in the address: `http://127.0.0.1:9999/#token=…`. Without the secret, every
+request for data is refused. Through a tunnel to another local port, change only the port.
+
+Each browser tab needs the full address once; reloading is fine. Scripts send the secret
+in an `x-workbench-token` header. It stops with the workbench, so a restart needs the new
+address. `--app` can't use it, because the browser's arguments aren't private.
 
 ## What the UI gives you
 

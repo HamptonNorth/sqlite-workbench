@@ -508,3 +508,19 @@ test("About shows the version, build date and details", async () => {
   button("Close").click(); await settle();
   expect($(".about")).toBeNull();
 });
+
+test("takes the secret out of the address, and sends it with every request", async () => {
+  const seen = [];
+  const note = (path, reply) => ({ [path]: (_, init) => { seen.push([path, init.headers["x-workbench-token"]]); return answer(reply); } });
+  window.location.hash = "#token=s3cret";
+  const { type, ctrlEnter } = await mount({
+    ...note("/tables", { tables: [] }), ...note("/run", { mode: "write", committed: false, rowsAffected: 1 }), ...note("/tab-state", {}),
+    ...note("/capabilities", { canWrite: true, persistTabs: true, database: { path: "/x/app.db" } }),
+  });
+  expect(window.location.hash).toBe("");
+  await type("DELETE FROM t");
+  await ctrlEnter();
+  document.querySelector("sqlite-workbench").remove();   // saves its tabs on the way out
+  expect(new Set(seen.map(([path]) => path))).toEqual(new Set(["/capabilities", "/tables", "/run", "/tab-state"]));
+  expect(new Set(seen.map(([, token]) => token))).toEqual(new Set(["s3cret"]));
+});

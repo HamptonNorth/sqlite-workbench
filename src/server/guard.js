@@ -10,7 +10,13 @@
 //     so only accept hosts we expect. An IP address is always fine: rebinding
 //     needs a name.
 
+//
+// A third caller gets past both: another ACCOUNT on the same computer, which can
+// open 127.0.0.1 as easily as we can. On a shared server that matters, so there
+// the API also wants a secret made up for this run (--token). See withoutToken().
+
 import { isIP } from "node:net";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 function hostnameOf(hostHeader) {
   try { return new URL(`http://${hostHeader}`).hostname.toLowerCase(); } catch { return null; }
@@ -46,4 +52,25 @@ export function refuse(req, { allowHosts = [] } = {}) {
     if (type !== "application/json") return { status: 415, error: "Send application/json." };
   }
   return null;
+}
+
+/** The header that carries the secret. Not a cookie: the browser shares those between
+ *  every port of 127.0.0.1, so two workbenches would swap theirs, and other local
+ *  servers would be sent them. */
+export const TOKEN_HEADER = "x-workbench-token";
+
+export const newToken = () => randomBytes(32).toString("base64url");
+
+const digest = (s) => createHash("sha256").update(s).digest();
+
+/** @returns null if the request carries the secret, or none is needed; else { status, error, code } */
+export function withoutToken(req, token) {
+  if (!token) return null;
+  // Hashed first, because timingSafeEqual needs equal lengths.
+  if (timingSafeEqual(digest(req.headers.get(TOKEN_HEADER) ?? ""), digest(token))) return null;
+  return {
+    status: 401,
+    code: "token",
+    error: "This workbench is protected. Open the full address it printed when it started, including the part after #.",
+  };
 }

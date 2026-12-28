@@ -1,6 +1,6 @@
 // The project registry - the same file scripts/remote.js uses. The server reads
-// it so the UI can list remote projects alongside local databases (it can't open
-// a remote project directly; it shows the operator the ops commands instead).
+// it so the UI can list remote projects alongside local databases, and open them
+// over SSH (see remote-session.js) or show the operator the ops commands.
 //
 // Resolution order: $SWB_PROJECTS, then ./projects.json, then
 // ~/.config/sqlite-workbench/projects.json.

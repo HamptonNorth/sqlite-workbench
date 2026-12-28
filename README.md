@@ -205,7 +205,8 @@ address. `--app` can't use it, because the browser's arguments aren't private.
 - **Snippets**: saved queries, **per database**, shared across users, owner-only
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or
-  see the ops commands for a remote project. **Open…** beside it opens any SQLite
+  open a remote project's database over SSH
+  ([how](docs/OPERATIONS.md#open-a-project-from-the-menu)). **Open…** beside it opens any SQLite
   file on your computer (Linux desktop only, with kdialog or zenity).
 - **Allow editing** switches to read/write, and **Make read-only** back. A
   double-clicked cell offers it too.
@@ -280,6 +281,7 @@ src/server/
   guard.js            # refuses requests from other websites
   sidecar.js          # .workbench/<db>.sqlite: audit trail, snippets, history
   registry.js         # project registry loader
+  remote-session.js   # passes the page's requests on to a workbench on a server
   opsplan.js          # generates the runnable ops scripts
 src/shared/
   values.js           # how values travel, display and export

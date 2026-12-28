@@ -37,6 +37,9 @@ const BROWSE_LIMIT = 500;
 // Cancel appears once a statement has run this long; most are done sooner.
 const CANCEL_AFTER_MS = 300;
 
+// How often to ask whether the connection to a server is still up.
+const REMOTE_CHECK_MS = 5000;
+
 // Matches listed at once in the history window.
 const HISTORY_SHOWN = 200;
 
@@ -151,6 +154,9 @@ class SqlWorkbench extends LitElement {
     _canOpen:  { state: true },   // any database, through a file dialog
     _databases:{ state: true },   // { current, local[], projects[] } | null
     _projectInfo: { state: true },// a remote project shown in the "how to" modal | null
+    _projectError: { state: true }, // why it could not be opened, in that modal | null
+    _remote:   { state: true },   // { project, server, lost } when the open database is on a server | null
+    _connecting: { state: true }, // { name, cancelling } the project being opened | null
     _scripts:  { state: true },   // { investigate?, edit? } cached full scripts
     _scriptOpen:{ state: true },  // { investigate?:bool, edit?:bool }
     _catalog:  { state: true },   // tables, columns, keys, functions - see GET /catalog
@@ -197,7 +203,8 @@ class SqlWorkbench extends LitElement {
     this._busy = false;
     this._canWrite = this._canSwitch = this._canOpen = false;
     this._databases = null;
-    this._projectInfo = null;
+    this._projectInfo = this._projectError = null;
+    this._remote = this._connecting = null;
     this._scripts = {};
     this._scriptOpen = {};
     this._version = "";
@@ -222,7 +229,7 @@ class SqlWorkbench extends LitElement {
     // The address of a restarted workbench, pasted over this page, doesn't load it again.
     this._onHash = () => { if (takeToken()) window.location.reload(); };
     window.addEventListener("hashchange", this._onHash);
-    await Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
+    await this._loadAll();
   }
 
   firstUpdated() {
@@ -246,6 +253,7 @@ class SqlWorkbench extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    clearInterval(this._remoteTimer);
     if (this._onHash) window.removeEventListener("hashchange", this._onHash);
     if (this._onResize) window.removeEventListener("resize", this._onResize);
     if (this._onHide) window.removeEventListener("pagehide", this._onHide);
@@ -271,7 +279,12 @@ class SqlWorkbench extends LitElement {
     } catch { /* nothing more we can do at unload */ }
   }
 
-  updated() { this._persist(); }
+  updated() {
+    this._persist();
+    // Picking an entry isn't yet being connected to it: always show what is open.
+    const menu = this.renderRoot.querySelector(".connect select");
+    if (menu) menu.value = this._connectValue();
+  }
 
   _tabState() {
     return { tabs: this._tabs, active: this._active, topH: this._topH, wrapCells: this._wrapCells };
@@ -345,6 +358,7 @@ class SqlWorkbench extends LitElement {
     if (body !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(body); }
     const res = await fetch(this.base + path, init);
     const data = await res.json().catch(() => ({}));
+    if (data.code === "remote_lost") this._lostRemote(data.error);
     if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { code: data.code });
     return data;
   }
@@ -362,6 +376,8 @@ class SqlWorkbench extends LitElement {
       this._canOpen = !!caps.canOpen;
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
+      this._remote = caps.remote ?? null;
+      this._watchRemote();
       this._persistTabs = !!caps.persistTabs;
       this._serverHistory = !!caps.history;
       if (caps.database?.name) document.title = `${caps.database.name} - SQLite Workbench`;
@@ -411,26 +427,87 @@ class SqlWorkbench extends LitElement {
 
   // The <select> value for the currently-connected database.
   _connectValue() {
-    const cur = this._databases?.current?.name;
-    const local = this._databases?.local?.some((l) => l.name === cur);
-    return local ? `local:${cur}` : "current";
+    const dbs = this._databases;
+    if (dbs?.project) return dbs.projects?.some((p) => p.name === dbs.project) ? `project:${dbs.project}` : "current";
+    const cur = dbs?.current?.name;
+    return dbs?.local?.some((l) => l.name === cur) ? `local:${cur}` : "current";
   }
 
   _onConnectChange(e) {
     const val = e.target.value;
+    e.target.value = this._connectValue();       // until it's really open
     if (val === "current") return;
     if (val.startsWith("project:")) {
-      // Remote projects can't be opened here - show the operator how. Revert the
-      // dropdown to the current database (we didn't switch).
-      const name = val.slice("project:".length);
-      this._projectInfo = this._databases?.projects?.find((p) => p.name === name) ?? null;
-      this._scripts = {};        // fresh per project
-      this._scriptOpen = {};
-      e.target.value = this._connectValue();
+      const p = this._databases?.projects?.find((p) => p.name === val.slice("project:".length));
+      if (!p) return;
+      if (!this._databases.canConnect || !p.host || !p.remoteDb) this._showProject(p);
+      else if (this._mayDiscard()) this._openProject(p);
       return;
     }
-    if (!this._mayDiscard()) { e.target.value = this._connectValue(); return; }
+    if (!this._mayDiscard()) return;
     if (val.startsWith("local:")) this._connectTo(val.slice("local:".length));
+  }
+
+  // How to work on a project without connecting to it, and why connecting failed.
+  _showProject(p, error = null) {
+    this._projectInfo = p;
+    this._projectError = error;
+    this._scripts = {};        // fresh per project
+    this._scriptOpen = {};
+  }
+
+  // Open a project's database over SSH. What's open now stays open until it answers.
+  async _openProject(p) {
+    if (this._connecting) return;
+    this._projectInfo = null;
+    this._connecting = { name: p.name, cancelling: false };
+    await this._switchDb(() => this._post("/remote/connect", { name: p.name }), (e) => this._showProject(p, e.message));
+    this._connecting = null;
+  }
+  _cancelConnecting() {
+    this._connecting = { ...this._connecting, cancelling: true };
+    this._post("/remote/cancel", {}).catch(() => { /* its own outcome will show */ });
+  }
+
+  // Back to the local database that was open before.
+  _disconnect() {
+    if (this._busy || !this._mayDiscard()) return;
+    return this._switchDb(() => this._post("/remote/disconnect", {}));
+  }
+
+  // The same database again, so everything on the page still belongs to it.
+  async _reconnect() {
+    if (this._busy) return;
+    const name = this._remote.project;
+    this._error = ""; this._notice = ""; this._busy = true;
+    this._connecting = { name, cancelling: false };
+    try {
+      const { cancelled, database } = await this._post("/remote/connect", { name });
+      if (cancelled) return;
+      const same = database.path === this._dbPath;   // projects.json may have been edited
+      if (!same) this._forgetDb();
+      await this._loadAll();
+      this._notice = `Connected to ${database.name} again, read-only.`;
+    } catch (e) { this._error = e.message; }
+    finally { this._busy = false; this._connecting = null; }
+  }
+
+  // Say so when the connection drops, rather than at the next thing you try.
+  _watchRemote() {
+    clearInterval(this._remoteTimer);
+    if (!this._remote || this._remote.lost) return;
+    this._remoteTimer = setInterval(async () => {
+      const db = this._dbPath;
+      const now = await this._get("/remote/status").catch(() => null);
+      if (now?.lost && now.database.path === db && db === this._dbPath) this._lostRemote(now.lost);
+    }, REMOTE_CHECK_MS);
+  }
+  _lostRemote(why) {
+    if (!this._remote || this._remote.lost) return;
+    this._remote = { ...this._remote, lost: why };
+    this._canWrite = this._canSwitch = false;       // Reconnect asks again
+    this._notice = "";
+    this._watchRemote();
   }
 
   // Switch the server to another local database and reload everything for it.
@@ -467,22 +544,30 @@ class SqlWorkbench extends LitElement {
     grid?._openOrEdit(r, c);
   }
 
-  async _switchDb(ask) {
+  _loadAll() {
+    return Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
+  }
+
+  // Drop what describes the OLD database; keep scratch SQL tabs.
+  _forgetDb() {
+    this._tabs = this._tabs.filter((t) => t.kind === "sql");
+    if (this._tabs.length === 0) this._tabs = [sqlTab()];
+    if (!this._tabs.some((t) => t.id === this._active)) this._active = this._tabs[0].id;
+    this._result = null;
+    this._picked = [];
+    this._openTables = new Set();
+  }
+
+  async _switchDb(ask, onError = (e) => { this._error = e.message; }) {
     this._error = ""; this._notice = ""; this._busy = true;
     try {
       const { cancelled, database } = await ask();
       if (cancelled) return;
-      // Schema tabs describe the OLD database - drop them; keep scratch SQL tabs.
-      this._tabs = this._tabs.filter((t) => t.kind === "sql");
-      if (this._tabs.length === 0) this._tabs = [sqlTab()];
-      if (!this._tabs.some((t) => t.id === this._active)) this._active = this._tabs[0].id;
-      this._result = null;
-      this._picked = [];
-      this._openTables = new Set();
-      await Promise.all([this._loadCaps(), this._loadTables(), this._loadSnippets(), this._loadDatabases(), this._loadCatalog()]);
+      this._forgetDb();
+      await this._loadAll();
       this._notice = `Connected to ${database.name}.`;
     } catch (e) {
-      this._error = e.message;
+      onError(e);
       await this._loadDatabases();   // resync the dropdown to reality
     } finally {
       this._busy = false;
@@ -1049,6 +1134,8 @@ class SqlWorkbench extends LitElement {
           ${this._renderConnect()}
           ${this._canOpen ? html`<button class="link small" ?disabled=${this._busy} title="Open any SQLite database on this computer"
             @click=${() => this._openFile()}>Open…</button>` : ""}
+          ${this._remote && !this._remote.lost ? html`<button class="link small" ?disabled=${this._busy} title=${`Close the connection to ${this._remote.server} and go back to the local database`}
+            @click=${() => this._disconnect()}>Disconnect</button>` : ""}
           <span class="spacer"></span>
           ${this._canWrite ? html`<button class="link" title="Put the database back to how it was before a committed change"
             @click=${() => this._openSnapshots()}>Snapshots</button>` : ""}
@@ -1057,6 +1144,11 @@ class SqlWorkbench extends LitElement {
           <button class="link" @click=${() => this._openAbout()}>About</button>
         </div>
 
+        ${this._connecting ? html`<div class="banner notice">Connecting to ${this._connecting.name}…
+          <button class="link small" ?disabled=${this._connecting.cancelling} @click=${() => this._cancelConnecting()}>${this._connecting.cancelling ? "Cancelling…" : "Cancel"}</button></div>`
+          : this._remote?.lost ? html`<div class="banner err">The connection to ${this._remote.server} was lost.
+          <button class="link small" ?disabled=${this._busy} @click=${() => this._reconnect()}>Reconnect</button>
+          <button class="link small" ?disabled=${this._busy} @click=${() => this._disconnect()}>Back to the local database</button></div>` : ""}
         ${this._error ? html`<div class="banner err">${this._error}</div>` : ""}
         ${this._notice ? html`<div class="banner notice">${this._notice}</div>` : ""}
 
@@ -1155,24 +1247,24 @@ class SqlWorkbench extends LitElement {
   }
 
   // "Connect to:" — local databases in the data dir, then remote projects. A
-  // local pick switches the connection; a project pick explains the ops flow.
+  // local pick switches the connection; a project pick opens it over SSH, or
+  // explains the ops flow where this workbench may not connect.
   _renderConnect() {
     const dbs = this._databases;
     if (!dbs) return "";
-    const cur = dbs.current?.name;
-    const curIsLocal = dbs.local?.some((l) => l.name === cur);
+    const cur = dbs.current?.name, open = this._connectValue();
     return html`
       <label class="connect">Connect to:
         <select @change=${(e) => this._onConnectChange(e)}>
-          ${curIsLocal ? "" : html`<option value="current" selected>${cur} (current)</option>`}
+          ${open !== "current" ? "" : html`<option value="current" selected>${cur} (current)</option>`}
           <optgroup label="Local databases">
             ${(dbs.local ?? []).map(
-              (l) => html`<option value="local:${l.name}" ?selected=${l.name === cur}>${l.name}</option>`
+              (l) => html`<option value="local:${l.name}" ?selected=${open === `local:${l.name}`}>${l.name}</option>`
             )}
           </optgroup>
           ${dbs.projects?.length
             ? html`<optgroup label="Projects (remote)">
-                ${dbs.projects.map((p) => html`<option value="project:${p.name}">${p.name}  ↗</option>`)}
+                ${dbs.projects.map((p) => html`<option value="project:${p.name}" ?selected=${open === `project:${p.name}`}>${p.name}  ↗</option>`)}
               </optgroup>`
             : ""}
         </select>
@@ -1252,9 +1344,11 @@ class SqlWorkbench extends LitElement {
             <button class="link" @click=${() => { this._projectInfo = null; }}>Close</button>
           </div>
           <div class="dbody">
+            ${this._projectError ? html`<div class="banner err">${this._projectError}</div>
+              <p><button class="btn" @click=${() => this._openProject(p)}>Try again</button></p>` : ""}
             <p class="muted">This database lives on <code>${p.host ?? "?"}</code>${
               p.remoteDb ? html` at <code>${p.remoteDb}</code>` : ""
-            }. The workbench can't open it directly — use the support scripts, which stop the
+            }. ${this._databases?.canConnect ? "You can also work on a copy, with" : "This workbench can't open it directly. Use"} the support scripts, which stop the
             service, work on a copy locally with guard rails, and put it back. Trust nothing you
             haven't read: expand “the exact script” to see (and run) every command yourself.</p>
             ${this._projectAction("investigate", "Investigate (read-only)",

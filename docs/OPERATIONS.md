@@ -83,8 +83,33 @@ script this runs"** expander shows it with a copy button.
 
 > **In the app:** the workbench header has a **"Connect to:"** dropdown listing
 > the databases in the data dir (switch to any with one click) followed by your
-> registry **projects**. Picking a project can't open it remotely — it pops up
-> the exact `investigate` / `edit` commands below.
+> registry **projects**. Picking a project opens its live database over SSH. If that
+> isn't possible, it says why and shows the exact `investigate` / `edit` commands below.
+
+## Open a project from the menu
+
+Pick a project under **Connect to → Projects (remote)**. The workbench connects to
+its `host` and opens its `remoteDb`, exactly as `sqlite-workbench host:/path/app.db`
+does, but in the page you already have open.
+
+- It opens **read-only**, even if you were editing a local database. **Allow editing**
+  works as usual, on the **live** database: the service keeps running.
+- The menu and window title name the server, such as `nuc: app.db`.
+- **SSH must work without asking anything**, because there is no terminal to ask in.
+  Load your key into the SSH agent, and connect once with `ssh <host>` first so the
+  server's key is known.
+- The server needs the **same version** of the workbench. If it isn't on the PATH there,
+  give its location as `"remoteBin"` in the project's entry.
+- It runs as your SSH login and never uses `sudo`. If that login can't read the file,
+  use the commands below.
+- **Disconnect** goes back to your local database. Opening another database, closing the
+  app window or stopping the workbench also disconnects. A change being saved is left
+  to finish first.
+- If the connection drops, your SQL and results stay on the page and nothing is sent
+  again by itself. **Reconnect** picks up where you were.
+
+Started with `--host` or `--allow-host`, the workbench only shows the commands: anyone
+who could reach it would otherwise be using your SSH login.
 
 ## Investigate (read-only)
 

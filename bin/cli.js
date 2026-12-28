@@ -11,11 +11,11 @@ import { resolve, basename, dirname } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
+import { connectRemote, parseTarget } from "../src/remote/connect.js";
 import { newToken } from "../src/server/guard.js";
 import { BUILD, VERSION } from "../src/server/version.js";
 import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
 import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
-import { parseTarget } from "../src/remote/connect.js";
 import { runRemote } from "../src/remote/cli.js";
 import { canShowDialogs, chooseDatabase, showError } from "../src/app/dialogs.js";
 
@@ -217,6 +217,7 @@ const server = startServer({ connection, makeConnection, dataDir, host, port, ba
   onPages: values.app ? (n) => { pages = n; } : undefined,
   options: process.argv.slice(2).filter((a) => a.startsWith("-")).join(" ") || "none",
   onSwitch: values.app ? rememberDatabase : undefined,
+  connectRemote: personal && !values.tunnel ? connectRemote : undefined,   // the menu's remote projects
   canSwitch: personal, chooseFile: personal && canShowDialogs() ? chooseDatabase : undefined });
 if (values.app) rememberDatabase(dbPath);
 
@@ -255,8 +256,12 @@ console.log("");
 console.log(`  Press Ctrl+C to stop.`);
 console.log("");
 
+let stopping = false;
 async function shutdown() {
+  if (stopping) process.exit(1); // asked twice: don't wait for a server
+  stopping = true;
   server.closeDialog();
+  try { await server.closeRemote(); } catch (e) { console.error(`could not disconnect cleanly: ${e.message}`); }
   if (pages) { server.closePages(); await Bun.sleep(200); } // let the message out
   try { server.stop(); } catch { /* ignore */ }
   try { connection.close(); } catch { /* ignore */ }

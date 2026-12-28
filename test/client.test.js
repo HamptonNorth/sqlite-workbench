@@ -524,3 +524,114 @@ test("takes the secret out of the address, and sends it with every request", asy
   expect(new Set(seen.map(([path]) => path))).toEqual(new Set(["/capabilities", "/tables", "/run", "/tab-state"]));
   expect(new Set(seen.map(([, token]) => token))).toEqual(new Set(["s3cret"]));
 });
+
+// ---- remote projects --------------------------------------------------------
+const PROJECTS = [{ name: "nuc", host: "me@nuc", remoteDb: "/srv/app.db" }, { name: "bare", host: "bare", remoteDb: null }];
+const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+const failed = (status, body) => ({ ok: false, status, json: async () => body });
+
+// The server's side: which database is open, and what /remote/connect answers.
+async function mountRemote({ connect, canConnect = true } = {}) {
+  const at = { remote: null, asked: [] };
+  const local = { name: "local.db", path: "/x/local.db" }, far = { name: "nuc: app.db", path: "me@nuc:/srv/app.db" };
+  const m = await mount({
+    "/capabilities": () => ok({ canWrite: false, canSwitch: true, database: at.remote ? far : local, remote: at.remote }),
+    "/databases": () => ok({ current: at.remote ? far : local, project: at.remote?.project ?? null, canConnect, local: [local], projects: PROJECTS }),
+    "/remote/connect": async (body) => {
+      at.asked.push(body);
+      const reply = await connect?.(body);
+      if (reply) return reply;
+      at.remote = { project: "nuc", server: "nuc", lost: null };
+      return ok({ ok: true, database: far });
+    },
+    "/remote/cancel": () => { at.asked.push("cancel"); at.cancel?.(); return ok({}); },
+    "/remote/disconnect": () => { at.remote = null; return ok({ ok: true, database: local }); },
+    "/run": () => (at.dropped ? failed(502, { error: "Not run: the connection to nuc was lost.", code: "remote_lost" })
+      : ok({ mode: "read", columns: ["n"], rows: [[1]], rowCount: 1 })),
+  });
+  const menu = () => m.$(".connect select");
+  const pick = async (value) => {
+    menu().value = value;
+    menu().dispatchEvent(new window.Event("change", { bubbles: true }));
+    await m.settle();
+  };
+  const text = () => m.el.shadowRoot.textContent.replace(/\s+/g, " ");
+  return { ...m, at, menu, pick, text };
+}
+
+test("choosing a remote project opens it, and Disconnect goes back", async () => {
+  const { at, el, menu, pick, button, settle, text } = await mountRemote();
+  await pick("project:nuc");
+  expect(at.asked).toEqual([{ name: "nuc" }]);         // a name: never a host or a path
+  expect(menu().value).toBe("project:nuc");
+  expect(el._dbPath).toBe("me@nuc:/srv/app.db");
+  expect(text()).toContain("Connected to nuc: app.db.");
+
+  button("Disconnect").click();
+  await settle();
+  expect(menu().value).toBe("local:local.db");
+  expect(button("Disconnect")).toBeUndefined();
+});
+
+test("a remote project that can't be opened says why, and offers another try", async () => {
+  let refuse = true;
+  const { at, menu, pick, button, settle, text } = await mountRemote({
+    connect: () => refuse && failed(502, { error: "nuc refused your key.", code: "sign-in" }) });
+  await pick("project:nuc");
+  expect(text()).toContain("nuc refused your key.");
+  expect(text()).toContain("scripts/remote.js investigate nuc");   // the other way still on offer
+  expect(menu().value).toBe("local:local.db");
+  refuse = false;
+  button("Try again").click();
+  await settle();
+  expect(at.asked).toHaveLength(2);
+  expect(menu().value).toBe("project:nuc");
+  expect(text()).not.toContain("refused");
+});
+
+test("connecting can be cancelled", async () => {
+  let at;
+  const m = await mountRemote({ connect: () => new Promise((resolve) => { at.cancel = () => resolve(ok({ cancelled: true })); }) });
+  at = m.at;
+  await m.pick("project:nuc");
+  expect(m.text()).toContain("Connecting to nuc…");
+  expect(m.menu().value).toBe("local:local.db");
+  m.button("Cancel").click();
+  await m.settle();
+  expect(at.asked.at(-1)).toBe("cancel");
+  expect(m.text()).not.toContain("Connecting to nuc…");
+  expect(m.menu().value).toBe("local:local.db");
+});
+
+test("a project is only explained when it can't be connected to", async () => {
+  const shared = await mountRemote({ canConnect: false });
+  await shared.pick("project:nuc");
+  expect(shared.at.asked).toEqual([]);
+  expect(shared.text()).toContain("nuc — remote project");
+  shared.el.remove();
+  const incomplete = await mountRemote();
+  await incomplete.pick("project:bare");
+  expect(incomplete.at.asked).toEqual([]);
+  expect(incomplete.text()).toContain("bare — remote project");
+});
+
+test("a dropped connection keeps your SQL and results, and Reconnect picks up again", async () => {
+  const { at, el, pick, type, ctrlEnter, button, settle, text } = await mountRemote();
+  await pick("project:nuc");
+  await type("SELECT 1 AS n");
+  await ctrlEnter();
+  const result = el._result;
+  el._lostRemote("gone");
+  await settle();
+  expect(text()).toContain("The connection to nuc was lost.");
+  button("Reconnect").click();
+  await settle();
+  expect(at.asked).toHaveLength(2);
+  expect(text()).not.toContain("was lost");
+  expect(el._result).toBe(result);
+  expect(el._tab.sql).toBe("SELECT 1 AS n");
+
+  at.dropped = true;                                   // found out by running something
+  await ctrlEnter();
+  expect(button("Back to the local database")).toBeDefined();
+});

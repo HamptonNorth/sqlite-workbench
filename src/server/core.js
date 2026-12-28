@@ -269,8 +269,8 @@ export function handleExport(sqlite, { sql, format } = {}) {
 // { sql, commit?, canWrite, who?, onExecute? }
 //   commit  - false (default) is a DRY RUN: the write is rolled back and we
 //             report what it WOULD have changed. true actually persists it.
-//   who     - identity for the audit trail (from the auth policy; Slice 6).
-//   onExecute - audit sink, called for every executed statement.
+//   who     - identity for the audit trail. Always null for now: there are no logins.
+//   onExecute - audit sink, called for every write, dry runs included. Not for reads.
 export function handleRun(sqlite, { sql, commit = false, canWrite = false, origins = canWrite, who = null, onExecute } = {}) {
   const text = String(sql ?? "").trim();
   if (!text) return { status: 400, body: { error: "no SQL supplied" } };
@@ -534,8 +534,8 @@ export async function handleRestore(sqlite, { file, log, canWrite = false, who =
 //
 // `store` is the sidecar snippet store (src/server/sidecar.js).
 
-// In dev mode there's no auth, so identity is null and snippets are owned by
-// null - a single local user, who may edit anything. With real auth (Slice 6)
+// There are no logins yet, so identity is null, snippets are owned by null, and
+// anyone may change them. Given a policy that names people (see startServer),
 // `owner` is the who, and only that who or an admin may change a snippet.
 function canEditSnippet(row, who, isAdmin) {
   return !!isAdmin || row.owner == null || row.owner === who;

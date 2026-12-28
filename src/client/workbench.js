@@ -1173,6 +1173,7 @@ class SqlWorkbench extends LitElement {
           : this._remote?.lost ? html`<div class="banner err">The connection to ${this._remote.server} was lost.
           <button class="link small" ?disabled=${this._busy} @click=${() => this._reconnect()}>Reconnect</button>
           <button class="link small" ?disabled=${this._busy} @click=${() => this._disconnect()}>Back to the local database</button></div>` : ""}
+        ${this._databases?.projectsProblem ? html`<div class="banner err">${this._databases.projectsProblem} Reload this page once it's fixed.</div>` : ""}
         ${this._error ? html`<div class="banner err">${this._error}</div>` : ""}
         ${this._notice ? html`<div class="banner notice">${this._notice}</div>` : ""}
 

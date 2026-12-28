@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { connectRemote } from "./connect.js";
-import { colourOf, serverName } from "../server/registry.js";
+import { colourOf, registryProblem, serverName } from "../server/registry.js";
 import { VERSION } from "../server/version.js";
 
 // Other accounts on this computer can read a browser's arguments, so don't put the
@@ -64,6 +64,8 @@ export async function runRemote({ open = true, ...opts }) {
   console.log("");
   console.log(`  Mode   ${write ? "read / write  (editing enabled)" : "read-only  (switch to editing in the page, or start with --write)"}`);
   console.log(`  Open   ${pageUrl}   ← ${opened ? "opening in your browser" : "open this in your browser"}`);
+  const problem = registryProblem();   // or the colour would be missing without a word
+  if (problem) console.log(`  Note   ⚠ ${problem}`);
   console.log(`  Note   This works on the live file on ${host}, not on a copy. Keep the address private: it lets its holder in.`);
   console.log("");
   console.log(`  Press Ctrl+C to stop, here and on ${host}.`);

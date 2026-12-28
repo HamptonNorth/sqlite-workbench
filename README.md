@@ -45,7 +45,7 @@ Layered on top:
 | Read-only until you say so | No write connection is even opened without `--write` or **Allow editing**. The page can only switch on your own computer: not with `--host` or `--allow-host` |
 | Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" (and how many more via triggers and cascades) and changes nothing. Only the exact SQL you previewed can be committed |
 | Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run). The last 10 per database are kept, in `sql-snapshots/` beside it, and can be restored from the UI |
-| Audit trail | Every executed statement recorded (who / sql / rows / committed / snapshot) |
+| Audit trail | Every write recorded, previews included (time / sql / rows / committed / snapshot). Not reads, and not who ran it: there are no logins |
 | Row cap + `busy_timeout` | A runaway query can't flood the browser or wedge the host app |
 | One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`, or by **Cancel**. Writes are never stopped part-way |
 | Same-site requests only | Other websites open in your browser can't call the API: foreign `Origin` and unexpected `Host` headers are refused |
@@ -66,14 +66,20 @@ git clone git@github.com:HamptonNorth/sqlite-workbench.git
 cd sqlite-workbench
 bun install
 
-# read-only against your own scratch DB in ./data
-bun run dev ./data/app.db
+# make a small sample shop database, data/sample.db, to try it on
+bun run sample
+
+# read-only
+bun run dev ./data/sample.db
 
 # enable editing
-bun run dev ./data/app.db --write
+bun run dev ./data/sample.db --write
 ```
 
-Open the printed `http://127.0.0.1:9999` in your browser (desktop only).
+Open the printed `http://127.0.0.1:9999` in your browser (desktop only). For your own
+data, give the path of any SQLite file instead.
+
+![The workbench with the sample database open: tables on the left, a query joining products to categories, and its results below](docs/screenshot.png)
 
 ## Linux app
 
@@ -204,8 +210,8 @@ address. `--app` can't use it, because the browser's arguments aren't private.
   statements, named after the database and headed with its full path.
 - **About** (or click the version number): version, build date, commit, SQLite version,
   file locations and more, to copy when looking into a problem.
-- **Snippets**: saved queries, **per database**, shared across users, owner-only
-  edit/delete.
+- **Snippets**: saved queries, **per database**. There are no logins, so everyone who
+  can open the workbench shares them, and can change or delete any of them.
 - **Connect to** selector: switch between local databases in the data dir, or
   open a remote project's database over SSH
   ([how](docs/OPERATIONS.md#open-a-project-from-the-menu)). **Open…** beside it opens any SQLite
@@ -309,6 +315,7 @@ src/client/
   edits.js            # which cells can be edited, and the edits waiting
   plan.js             # query plans in plain words
   index.html          # minimal shell that mounts it
+scripts/sample.js     # makes data/sample.db, to try the workbench on
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/connect.test.js  # opening a remote database, with fake-ssh.js as the network
 test/edit.test.js     # editing the right row, and restoring the right snapshot

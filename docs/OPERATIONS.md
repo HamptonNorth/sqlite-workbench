@@ -54,6 +54,29 @@ owner and permissions. Without it you'll get `scp: … Permission denied` on upl
 Registry resolution order: `$SWB_PROJECTS`, then `./projects.json`, then
 `~/.config/sqlite-workbench/projects.json`.
 
+### A colour for each server
+
+The page always names the computer its database is on, next to the title. Give each one
+a background colour too, with `colours` beside `projects` in the same file:
+
+```jsonc
+{
+  "colours": {
+    "local":   "seagreen",    // this computer
+    "nuc2023": "orange",      // what you type after "ssh", without any user@
+    "aph-vps": "red"
+  },
+  "projects": { }
+}
+```
+
+Any CSS colour works, such as `"red"` or `"#c00"`. The strip along the top is that colour and
+the background a light tint of it. Reload the page to see a change. The colours also
+apply to `sqlite-workbench aph-vps:/path/app.db`; restart that to see a change.
+
+A server with no colour, or one that isn't valid, is amber, so it never looks like this
+computer. This computer stays white unless `local` is set.
+
 Requirements: `ssh`/`scp` set up for the host (key-based auth recommended), and
 whatever `stop`/`start` need. If those use `sudo`, the scripts allocate a
 terminal (`ssh -t`) so you'll be **prompted for your sudo password** — once for

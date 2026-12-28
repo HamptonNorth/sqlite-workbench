@@ -3,6 +3,14 @@
   "//1": "projects.json (git-ignored) and edit. See docs/OPERATIONS.md for the full guide.",
   "//2": "Resolution order: $SWB_PROJECTS, then ./projects.json, then ~/.config/sqlite-workbench/projects.json.",
 
+  "//3": "colours: the page background for each server, by its ssh name, and for this computer (local). Any CSS colour.",
+
+  "colours": {
+    "local": "seagreen",
+    "server.example.com": "orange",
+    "billing.example.com": "red"
+  },
+
   "projects": {
     "myapp": {
       "host": "user@server.example.com",

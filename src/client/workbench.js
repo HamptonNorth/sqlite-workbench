@@ -21,6 +21,7 @@ import { LitElement, html, css } from "lit";
 import { guard } from "lit/directives/guard.js";
 import { createEditor } from "./editor.js";
 import { schemaDoc } from "./schema-doc.js";
+import { findTable, keyId, resolvePick } from "./relations.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
 import { displayValue, formatTable } from "../shared/values.js";
 import { historyEntry } from "../shared/history.js";
@@ -178,7 +179,8 @@ class SqlWorkbench extends LitElement {
     _scriptOpen:{ state: true },  // { investigate?:bool, edit?:bool }
     _catalog:  { state: true },   // tables, columns, keys, functions - see GET /catalog
     _openTables:{ state: true },  // Set of tables whose columns are listed in the sidebar
-    _picked:   { state: true },   // [{ table, column }] ticked there, in order
+    _openKeys: { state: true },   // Set of "table\0column" whose lookup columns are listed
+    _picked:   { state: true },   // [{ table, column, via }] ticked there, in order
     _version:  { state: true },   // server version string, for the header
     _job:      { state: true },   // { id, slow, cancelling } the run or export under way | null
     _review:   { state: true },   // { body, changes, r } edits previewed, about to be committed | null
@@ -227,6 +229,7 @@ class SqlWorkbench extends LitElement {
     this._version = "";
     this._catalog = {};
     this._openTables = new Set();
+    this._openKeys = new Set();
     this._picked = [];
     this._editor = null;        // created on first render, once there's a shadow root
     this._job = null;
@@ -439,7 +442,7 @@ class SqlWorkbench extends LitElement {
     catch { this._catalog = {}; }
     this._editor?.catalogChanged();
     // Forget ticks on columns that are gone, after a switch or a committed change.
-    this._picked = this._picked.filter((p) => this._catalog.tables?.[p.table]?.columns.some((c) => c.name === p.column));
+    this._picked = this._picked.filter((p) => resolvePick(p, this._catalog));
   }
 
   async _loadDatabases() {
@@ -578,6 +581,7 @@ class SqlWorkbench extends LitElement {
     this._result = null;
     this._picked = [];
     this._openTables = new Set();
+    this._openKeys = new Set();
   }
 
   async _switchDb(ask, onError = (e) => { this._error = e.message; }) {
@@ -621,14 +625,20 @@ class SqlWorkbench extends LitElement {
     if (!open.delete(name)) open.add(name);
     this._openTables = open;
   }
-  _isPicked(table, column) { return this._picked.some((p) => p.table === table && p.column === column); }
-  _pick(table, column) {
-    this._picked = this._isPicked(table, column)
-      ? this._picked.filter((p) => !(p.table === table && p.column === column))
-      : [...this._picked, { table, column }];
+  _toggleKey(table, column) {
+    const open = new Set(this._openKeys), id = `${table}\0${column}`;
+    if (!open.delete(id)) open.add(id);
+    this._openKeys = open;
+  }
+  // `via` is the foreign key a lookup column is reached by; see resolvePick.
+  _isPicked(table, column, via) { return this._picked.some((p) => p.table === table && p.column === column && p.via === via); }
+  _pick(table, column, via) {
+    this._picked = this._isPicked(table, column, via)
+      ? this._picked.filter((p) => !(p.table === table && p.column === column && p.via === via))
+      : [...this._picked, { table, column, via }];
   }
   _pickAll(table, on) {
-    const others = this._picked.filter((p) => p.table !== table);
+    const others = this._picked.filter((p) => p.table !== table || p.via);
     this._picked = on ? [...others, ...this._catalog.tables[table].columns.map((c) => ({ table, column: c.name }))] : others;
   }
 
@@ -653,11 +663,33 @@ class SqlWorkbench extends LitElement {
       <ul class="cols">
         <li><label><input type="checkbox" .checked=${all} @change=${(e) => this._pickAll(table, e.target.checked)}>
           <span class="muted">all columns</span></label></li>
-        ${columns.map((c) => html`
-          <li><label title=${[c.name, c.type, c.pk && "primary key", c.fk && `→ ${c.fk.table}.${c.fk.column}`, c.generated && "generated"].filter(Boolean).join(" · ")}>
+        ${columns.map((c) => {
+          const keys = this._keysAt(table, c.name), open = this._openKeys.has(`${table}\0${c.name}`);
+          return html`
+          <li>${keys.length ? html`<button class="twist" title=${`Look up columns in ${keys.map((k) => k.table).join(" or ")}`} aria-expanded=${open}
+            @click=${() => this._toggleKey(table, c.name)}>${open ? "▾" : "▸"}</button>` : ""}<label title=${[c.name, c.type, c.pk && "primary key", c.fk && `→ ${c.fk.table}.${c.fk.column}`, c.generated && "generated"].filter(Boolean).join(" · ")}>
             <input type="checkbox" .checked=${this._isPicked(table, c.name)} @change=${() => this._pick(table, c.name)}>
             <span class="colname">${c.name}</span>
-            <span class="coltype">${c.pk ? "PK " : ""}${c.fk ? "FK " : ""}${c.type.toLowerCase()}</span></label></li>`)}
+            <span class="coltype">${c.pk ? "PK " : ""}${c.fk ? "FK " : ""}${c.type.toLowerCase()}</span></label></li>
+          ${open ? keys.map((k) => this._renderLookup(table, k)) : ""}`;
+        })}
+      </ul>`;
+  }
+
+  // A key of several columns is listed once, under its first.
+  _keysAt(table, column) {
+    return (this._catalog.tables[table].foreignKeys ?? []).filter((k) => k.from[0].toLowerCase() === column.toLowerCase());
+  }
+  _renderLookup(table, key) {
+    const via = keyId(key), target = findTable(this._catalog, key.table);
+    return html`
+      <li class="muted lookup">→ ${target.name}</li>
+      <ul class="cols lookup">
+        ${target.columns.map((c) => html`
+          <li><label title=${`${target.name}.${c.name}, looked up by ${key.from.join(", ")}`}>
+            <input type="checkbox" .checked=${this._isPicked(table, c.name, via)} @change=${() => this._pick(table, c.name, via)}>
+            <span class="colname">${c.name}</span>
+            <span class="coltype">${c.pk ? "PK " : ""}${c.type.toLowerCase()}</span></label></li>`)}
       </ul>`;
   }
 
@@ -665,10 +697,12 @@ class SqlWorkbench extends LitElement {
     const n = this._picked.length;
     if (!n) return "";
     const writable = this._canWrite && canWriteTo(this._picked, this._catalog);
+    const lookups = this._picked.some((p) => p.via);
     return html`
       <div class="picked">
         <span class="muted">${n} column${n === 1 ? "" : "s"}</span>
-        <button ?disabled=${!this._isSql} title="Insert the names at the caret, in the order ticked"
+        <button ?disabled=${!this._isSql || lookups}
+          title=${lookups ? "Looked-up columns need a join: use SELECT" : "Insert the names at the caret, in the order ticked"}
           @click=${() => this._insertPicked()}>Insert</button>
         <button title="New tab with a SELECT, joining the tables by foreign key"
           @click=${() => this._generate(generateSelect)}>SELECT</button>
@@ -1604,6 +1638,8 @@ class SqlWorkbench extends LitElement {
     .twist { border: 0; background: none; padding: 0 2px; width: 16px; font-size: 10px; color: var(--muted); flex-shrink: 0; }
     .twist:hover { color: var(--ink); }
     .side ul.cols { margin: 0 0 4px 18px; font-size: 12px; }
+    .cols .twist { margin: 0 -2px 0 -18px; }   /* hangs left, so the tick boxes line up */
+    .side li.lookup { margin-left: 18px; font-size: 11px; }
     .cols label { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; cursor: pointer; }
     .cols input { margin: 0; flex-shrink: 0; }
     .colname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

@@ -167,6 +167,11 @@ address. `--app` can't use it, because the browser's arguments aren't private.
   `Enter` inserts them in that order. `Tab` straight after `*` or `p.*` writes out
   its columns. Or expand a table in the sidebar and tick columns there, to insert
   them or to generate a `SELECT` (related tables joined), `INSERT` or `UPDATE`.
+- **Descriptions for foreign keys**: in the sidebar, open a foreign key such as
+  `category_id` and tick `description` in the table it points to, then **SELECT**. The
+  join is written for you and the column headed `category_description`. Rows with an
+  empty key are kept, and two keys to the same table each get their own join. It needs
+  the key to be declared (`REFERENCES`).
 - **Results grid**, up to 10,000 rows: click a column name to sort, drag its edge to
   resize (double-click to fit), **Find in results** to search every column, and
   **Filters** for a box per column (`abc`, `=abc`, `!abc`, `>5`, `null`, `!null`).

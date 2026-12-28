@@ -28,6 +28,31 @@ export function joinConditions(left, right, catalog) {
   return [...new Set([...from(left, right, false), ...from(right, left, true)])];
 }
 
+/** Names one foreign key among its table's: a column can have several, a key several columns. */
+export const keyId = (key) => JSON.stringify([key.from, key.table]);
+
+/**
+ * What a ticked { table, column, via } reads. With `via`, a keyId, the column is
+ * in the table that key of `table` points to, not in `table` itself.
+ * @returns {{key: object | null, source: object, column: object} | null}  null if it's gone
+ */
+export function resolvePick({ table, column, via }, catalog) {
+  const own = findTable(catalog, table);
+  const key = via ? own?.foreignKeys?.find((k) => keyId(k) === via) : null;
+  const source = via ? key && findTable(catalog, key.table) : own;
+  const found = source?.columns.find((c) => c.name === column);
+  return found ? { key, source, column: found } : null;
+}
+
+/** Can a row leave this key empty? Then a plain JOIN would drop the row. */
+export function isOptional(table, key, catalog) {
+  const { columns } = findTable(catalog, table);
+  return key.from.some((name) => {
+    const c = columns.find((x) => same(x.name, name));
+    return !c?.notnull && !c?.auto;
+  });
+}
+
 /** Tables one foreign key away from this one, in either direction. */
 export function neighbours(table, catalog) {
   const out = new Set((findTable(catalog, table)?.foreignKeys ?? []).map((k) => findTable(catalog, k.table)?.name));

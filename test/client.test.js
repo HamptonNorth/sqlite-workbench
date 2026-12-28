@@ -688,3 +688,33 @@ test("a page served by another computer goes by the name and colour in its link"
   expect(window.location.hash).toBe("");
   expect([m.label(), m.colour()]).toEqual(["nuc", "#c00"]);
 });
+
+// ---- the sidebar --------------------------------------------------------------
+test("a foreign key opens to tick columns of the table it points to", async () => {
+  const id = { name: "id", type: "INTEGER", pk: true };
+  const answer = (body) => () => ({ ok: true, status: 200, json: async () => body });
+  const { el, settle } = await mount({
+    "/tables": answer({ tables: [{ name: "goods", rows: 1 }] }),
+    "/catalog": answer({ tables: {
+      goods: { type: "table", columns: [id, { name: "category_id", type: "INTEGER", fk: { table: "category", column: "id" } }],
+        foreignKeys: [{ table: "category", from: ["category_id"], to: ["id"] }] },
+      category: { type: "table", columns: [id, { name: "description", type: "TEXT" }] },
+    } }),
+  });
+  const press = async (sel) => { el.shadowRoot.querySelector(sel).click(); await settle(); };
+  await press(".side .twist");
+  await press(".cols .twist");
+  await press('.cols [title^="category.description"] input');
+  expect(el._picked).toMatchObject([{ table: "goods", column: "description" }]);
+  // Inserting names alone would leave out the join they need, and nothing here is writable.
+  const buttons = [...el.shadowRoot.querySelectorAll(".picked button")].map((b) => [b.textContent, b.disabled]);
+  expect(buttons.slice(0, 2)).toEqual([["Insert", true], ["SELECT", false]]);
+  expect(buttons.length).toBe(3);
+
+  // "All columns" is the table's own, and leaves the lookup ticked.
+  await press(".cols input");
+  expect(el._picked.map((p) => p.column)).toEqual(["description", "id", "category_id"]);
+  await press(".cols input");
+  await press(".picked button:nth-of-type(2)");
+  expect(el._tabs.at(-1).sql).toBe("SELECT c.description AS category_description\nFROM goods g\nLEFT JOIN category c ON c.id = g.category_id\nLIMIT 500;");
+});

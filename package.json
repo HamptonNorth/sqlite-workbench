@@ -1,6 +1,6 @@
 {
   "name": "sqlite-workbench",
-  "version": "0.0.7",
+  "version": "0.0.9",
   "private": true,
   "type": "module",
   "description": "Standalone browser SQL workbench for a SQLite file. Read-only by default; opt-in editing with guard rails.",
@@ -11,6 +11,7 @@
   "scripts": {
     "start": "bun run bin/cli.js",
     "dev": "bun --hot bin/cli.js",
+    "sample": "bun scripts/sample.js",
     "test": "bun test test/",
     "build": "bun scripts/build.js",
     "package": "bun run build && bun scripts/package.js",

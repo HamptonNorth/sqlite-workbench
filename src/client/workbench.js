@@ -23,11 +23,14 @@ import { createEditor } from "./editor.js";
 import { schemaDoc } from "./schema-doc.js";
 import { findTable, keyId, resolvePick } from "./relations.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "./generate.js";
-import { displayValue, formatTable } from "../shared/values.js";
+import { displayValue, formatTable, sqlLiteral } from "../shared/values.js";
+import { splitStatements } from "../shared/sql.js";
 import { historyEntry } from "../shared/history.js";
 import { loadHistory, addHistory, clearHistory, searchHistory } from "./history.js";
 import { copyText } from "./clipboard.js";
 import { clearPending, collectEdits, editPlan, pendingCount } from "./edits.js";
+import { parameters } from "../shared/params.js";
+import { kindOf, valueOf } from "./params.js";
 import { readPlan } from "./plan.js";
 import { newView } from "./grid.js";   // also registers <wb-grid>
 
@@ -184,6 +187,7 @@ class SqlWorkbench extends LitElement {
     _version:  { state: true },   // server version string, for the header
     _job:      { state: true },   // { id, slow, cancelling } the run or export under way | null
     _review:   { state: true },   // { body, changes, r } edits previewed, about to be committed | null
+    _ask:      { state: true },   // { sql, fields: [{ name, text, kind }] } the values being asked for | null
     _about:    { state: true },   // what the About box shows | null
     _plan:     { state: true },   // { steps, sql } the query plan on show | null
     _snaps:    { state: true },   // { list, open, diff, error } the snapshots window | null
@@ -234,7 +238,7 @@ class SqlWorkbench extends LitElement {
     this._editor = null;        // created on first render, once there's a shadow root
     this._job = null;
     this._history = null;
-    this._review = null;
+    this._review = this._ask = null;
     this._plan = this._about = null;
     this._snaps = null;
     this._serverHistory = false;  // set from /capabilities: --history
@@ -259,6 +263,7 @@ class SqlWorkbench extends LitElement {
     this._onEscape = (e) => {
       if (e.key !== "Escape") return;
       if (this._cellView) this._cellView = null;
+      else if (this._ask) this._closeAsk();
       else if (this._busy) return;                 // a commit or restore is under way
       else this._review = this._about = this._plan = this._snaps = this._history = null;
     };
@@ -817,28 +822,99 @@ class SqlWorkbench extends LitElement {
     finally { this._busy = false; }
   }
 
-  async _run(commit = false) {
+  async _run(commit = false, params) {
     const { id: tabId, sql } = this._tab;
     if (this._busy || !this._isSql || !sql.trim()) return;
     if (commit && !this._pending) return;
+    if (commit) params = this._pending.params;      // what was previewed, never asked again
+    else if (!params && this._askValues(sql)) return;
     if (!this._mayDiscard()) return;
     const db = this._dbPath, started = Date.now();
     const remember = (outcome) => { if (!this._serverHistory) addHistory(db, historyEntry(sql, outcome, started)); };
     this._error = ""; this._notice = ""; this._busy = true; this._result = null;
     try {
-      const r = await this._send("/run", { sql, commit, db });
+      const r = await this._send("/run", { sql, params, commit, db });
       remember(r);
       if (r.mode === "write") this._notice = r.message;
       if (r.capped) this._notice = `Loaded the first ${r.rows.length.toLocaleString("en")} of ${r.rowCount.toLocaleString("en")} rows.${r.mode === "read" ? " Export gets all of them." : ""}`;
       // A committed change may have altered the schema, and will have the counts.
       if (r.committed) { this._loadTables(); this._loadCatalog(); }
       // Switched database while it ran: these rows belong to the old one.
-      if (db === this._dbPath) this._result = { ...r, sql, tabId };
+      if (db === this._dbPath) this._result = { ...r, sql, params, tabId };
     } catch (e) {
       this._failed(e);
       if (e.code !== "db_changed") remember({ error: e.message, code: e.code });
     }
     finally { this._busy = false; }
+  }
+
+  // ---- values for :id and the like ----------------------------------------------
+  // Asks for them if the statement has any. What was typed last time is kept with the
+  // tab, like its SQL.
+  _askValues(sql) {
+    // The server refuses several statements at once, and values in a trigger.
+    const [stmt, ...more] = splitStatements(sql);
+    const wanted = !stmt || more.length || stmt.trigger ? [] : parameters(sql);
+    if (!wanted.length) return false;
+    const before = this._tab.values ?? {};
+    this._ask = { sql, fields: wanted.map(({ name }) => ({ text: "", kind: "", ...before[name], name })) };
+    this.updateComplete.then(() => {
+      const first = this.renderRoot.querySelector(".ask textarea");
+      first?.focus(); first?.select();
+    });
+    return true;
+  }
+  _closeAsk() {
+    this._ask = null;
+    this._editor.focus();
+  }
+  _setAsk(i, patch) {
+    this._ask = { ...this._ask, fields: this._ask.fields.map((f, n) => (n === i ? { ...f, ...patch } : f)) };
+  }
+  _runWithValues() {
+    const { sql, fields } = this._ask;
+    const params = Object.fromEntries(fields.map((f) => [f.name, valueOf(f)]));
+    if (sql !== this._tab.sql || Object.values(params).includes(undefined)) return;
+    this._patchTab({ values: { ...this._tab.values, ...Object.fromEntries(fields.map(({ name, text, kind }) => [name, { text, kind }])) } });
+    this._closeAsk();
+    return this._run(false, params);
+  }
+
+  _renderAsk() {
+    const a = this._ask;
+    if (!a) return "";
+    const ready = a.fields.every((f) => valueOf(f) !== undefined);
+    return html`
+      <div class="modal" @click=${() => this._closeAsk()}>
+        <div class="dialog ask" role="dialog" aria-label="Values for this query" @click=${(e) => e.stopPropagation()}>
+          <div class="dhead"><h3>Values for this query</h3><span class="spacer"></span>
+            <button class="link" @click=${() => this._closeAsk()}>Close</button></div>
+          <div class="askfields">
+            ${a.fields.map((f, i) => {
+              const kind = kindOf(f);
+              return html`<code>${f.name}</code>
+                <textarea rows="1" aria-label=${`Value for ${f.name}`} .value=${f.text} ?disabled=${kind === "null"}
+                  @input=${(e) => this._setAsk(i, { text: e.target.value })}
+                  @keydown=${(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); this._runWithValues(); } }}></textarea>
+                <select aria-label=${`Type of ${f.name}`} .value=${kind} @change=${(e) => this._setAsk(i, { kind: e.target.value })}>
+                  <option value="" ?selected=${kind === ""} hidden>Type</option>
+                  ${[["number", "Number"], ["text", "Text"], ["null", "NULL"]].map(([k, label]) => html`<option value=${k} ?selected=${kind === k}>${label}</option>`)}
+                </select>
+                ${kind === "number" && valueOf(f) === undefined ? html`<span class="askerr">Not a number. Correct it, or choose Text.</span>` : ""}`;
+            })}
+          </div>
+          <div class="dfoot"><span class="muted">Type values as they are, without quotes.</span><span class="spacer"></span>
+            <button class="btn" @click=${() => this._closeAsk()}>Cancel</button>
+            <button class="btn primary" ?disabled=${!ready} title="Run (Enter)" @click=${() => this._runWithValues()}>Run</button></div>
+        </div>
+      </div>`;
+  }
+
+  // Which values the result on show was run with.
+  _renderValues({ params }) {
+    if (!params) return "";
+    const short = (s) => (s.length > 60 ? `${s.slice(0, 60)}…` : s);
+    return html`<p class="muted usedvalues">With ${Object.entries(params).map(([name, v], i) => html`${i ? ", " : ""}<code title=${sqlLiteral(v)}>${name} = ${short(sqlLiteral(v))}</code>`)}</p>`;
   }
 
   // ---- editing cells ----------------------------------------------------------
@@ -872,8 +948,8 @@ class SqlWorkbench extends LitElement {
       this._notice = done.message;
       this._loadTables(); this._loadCatalog();
       // Show what the database holds now: triggers and column types have a say too.
-      const r = await this._send("/run", { sql: v.result.sql, commit: false, db: v.db });
-      if (this._result === saved) this._result = { ...r, sql: v.result.sql, tabId: v.result.tabId, keepPlace: true };
+      const r = await this._send("/run", { sql: v.result.sql, params: v.result.params, commit: false, db: v.db });
+      if (this._result === saved) this._result = { ...r, sql: v.result.sql, params: v.result.params, tabId: v.result.tabId, keepPlace: true };
       // A new row may not be in the query's own results: say where it went.
       if (done.added?.length) {
         const shown = new Set(r.rows.map((row) => JSON.stringify(v.plan.keyAt.map((k) => displayValue(row[k])))));
@@ -1169,7 +1245,7 @@ class SqlWorkbench extends LitElement {
     }
     this._error = ""; this._notice = ""; this._busy = true;
     try {
-      const { text, rowCount } = await this._send("/export", { sql: r.sql, format: kind, db: this._dbPath });
+      const { text, rowCount } = await this._send("/export", { sql: r.sql, params: r.params, format: kind, db: this._dbPath });
       download(file, text);
       this._notice = `Exported ${rowCount.toLocaleString("en")} rows.`;
     } catch (e) { this._failed(e); }
@@ -1207,6 +1283,7 @@ class SqlWorkbench extends LitElement {
           : this._remote?.lost ? html`<div class="banner err">The connection to ${this._remote.server} was lost.
           <button class="link small" ?disabled=${this._busy} @click=${() => this._reconnect()}>Reconnect</button>
           <button class="link small" ?disabled=${this._busy} @click=${() => this._disconnect()}>Back to the local database</button></div>` : ""}
+        ${this._databases?.projectsProblem ? html`<div class="banner err">${this._databases.projectsProblem} Reload this page once it's fixed.</div>` : ""}
         ${this._error ? html`<div class="banner err">${this._error}</div>` : ""}
         ${this._notice ? html`<div class="banner notice">${this._notice}</div>` : ""}
 
@@ -1295,6 +1372,7 @@ class SqlWorkbench extends LitElement {
         ${this._renderCellModal()}
         ${this._renderHistory()}
         ${this._renderReview()}
+        ${this._renderAsk()}
         ${this._renderPlan()}
         ${this._renderAbout()}
         ${this._renderSnapshots()}
@@ -1475,9 +1553,10 @@ class SqlWorkbench extends LitElement {
         <p class="writemsg ${r.committed ? "ok" : "pending"}">${stale
           ? "The SQL has changed since this preview. Run it again to see what it would do before committing."
           : r.message}</p>
+        ${stale ? "" : this._renderValues(r)}
         ${r.columns?.length && !stale ? this._renderGrid(r) : ""}`;
     }
-    return this._renderGrid(r);
+    return html`${this._renderValues(r)}${this._renderGrid(r)}`;
   }
 
   _renderGrid(r) {
@@ -1712,7 +1791,15 @@ class SqlWorkbench extends LitElement {
     .writemsg { font-size: 14px; margin: 0; }
     .writemsg.ok { color: #166534; }
     .writemsg.pending { color: var(--amber-ink); }
+    .usedvalues { margin: 0; overflow-wrap: anywhere; }
     .norows { margin: 0; }
+
+    .askfields { display: grid; grid-template-columns: max-content 1fr max-content; gap: 8px; align-items: center;
+      padding: 12px; overflow: auto; }
+    .askfields textarea, .askfields select { font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: #fff; }
+    .askfields textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .askfields textarea:disabled { background: #f3f4f6; color: transparent; }
+    .askerr { grid-column: 2 / -1; font-size: 12px; color: #991b1b; }
 
     .histsearch { flex: 1; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 6px; }
     .history { flex: 1; overflow: auto; margin: 0; padding: 0; list-style: none; }

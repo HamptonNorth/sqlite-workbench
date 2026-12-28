@@ -110,7 +110,7 @@ export function openSqlite({
     try {
       probe.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
       const stmt = probe.prepare(sql);
-      const info = { readonly: stmt.readonly, reader: stmt.reader };
+      const info = { readonly: stmt.readonly, reader: stmt.reader, params: stmt.paramsCount };
       stmt.finalize();
       return info;
     } finally {

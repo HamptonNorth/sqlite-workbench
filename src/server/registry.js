@@ -16,13 +16,29 @@ export function resolveRegistryPath(cwd = process.cwd()) {
   return join(homedir(), ".config", "sqlite-workbench", "projects.json");
 }
 
-// Never throws - a missing or malformed registry is an empty one.
-function readRegistry(cwd) {
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// Never throws. No registry is an empty one, and so is one that can't be used - but
+// then `problem` says why, because the person who wrote it needs to know.
+function load(cwd) {
   const path = resolveRegistryPath(cwd);
-  if (!existsSync(path)) return {};
-  try { return JSON.parse(readFileSync(path, "utf8")) ?? {}; }
-  catch { return {}; }
+  const unusable = (why) => ({ registry: {}, problem: `None of the projects or colours in ${path} are used, because ${why}` });
+  if (!existsSync(path)) return process.env.SWB_PROJECTS ? unusable("there is no such file. $SWB_PROJECTS names it.") : { registry: {}, problem: null };
+  let text, registry;
+  try { text = readFileSync(path, "utf8"); }
+  catch (e) { return unusable(`it can't be read: ${e.message}`); }
+  try { registry = JSON.parse(text); }
+  catch (e) { return unusable(`it isn't valid JSON: ${e.message.replace(/^JSON Parse error: /, "")}. JSON allows no // comments, and no comma after the last item.`); }
+  if (!isObject(registry)) return unusable("it isn't a JSON object, { … }.");
+  for (const key of ["projects", "colours"]) {
+    if (registry[key] !== undefined && !isObject(registry[key])) return unusable(`"${key}" in it isn't a JSON object, { … }.`);
+  }
+  return { registry, problem: null };
 }
+const readRegistry = (cwd) => load(cwd).registry;
+
+/** Why the registry can't be used, as a sentence to show. Null if it can, or there is none. */
+export const registryProblem = (cwd = process.cwd()) => load(cwd).problem;
 
 /** The server in what ssh is given: "me@nuc" is "nuc". */
 export const serverName = (host) => host.replace(/^.*@/, "");

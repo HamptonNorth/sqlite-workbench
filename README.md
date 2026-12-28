@@ -306,8 +306,8 @@ src/client/
   plan.js             # query plans in plain words
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
-test/edit.test.js     # editing the right row, and restoring the right snapshot
 test/connect.test.js  # opening a remote database, with fake-ssh.js as the network
+test/edit.test.js     # editing the right row, and restoring the right snapshot
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests
 docs/OPERATIONS.md    # the remote-support runbook
 ```

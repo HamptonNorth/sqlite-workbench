@@ -84,31 +84,49 @@ function confirm(question, { yes = false } = {}) {
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 
-// sha256sum output for the remote database and, when it holds data, its -wal: a
-// service that was killed (or never closed its connection) leaves committed rows
-// there that the main file doesn't have. Any failure stops the flow - "couldn't
-// look" must never read as "no WAL". A symlink is refused because SQLite keeps
-// the -wal beside the file it points to, where we wouldn't find it.
+// Files beside a database that are part of it when they hold data. After a
+// service is killed, -wal can have committed rows the main file lacks, and
+// -journal the original pages of a transaction that was only half written.
+const SIDECARS = ["-wal", "-journal"];
+
+// sha256sum output for the remote database and whichever sidecars hold data. Any
+// failure stops the flow - "couldn't look" must never read as "no sidecar". A
+// symlink is refused because SQLite keeps the sidecars beside the file it points
+// to, where we wouldn't find them.
 async function remoteFingerprint(host, remoteDb, dryRun) {
-  const db = shQuote(remoteDb), wal = shQuote(remoteDb + "-wal");
+  const db = shQuote(remoteDb);
+  const each = SIDECARS.map((s) => shQuote(remoteDb + s)).join(" ");
   const { code, stdout } = await run(["ssh", host,
     `if [ -L ${db} ]; then echo "remoteDb is a symlink; use the path of the real file" >&2; exit 1; fi; ` +
-    `sha256sum ${db} && if [ -s ${wal} ]; then sha256sum ${wal}; fi`],
+    `sha256sum ${db} || exit 1; for f in ${each}; do if [ -s "$f" ]; then sha256sum "$f" || exit 1; fi; done`],
     { dryRun, capture: true, allowFail: true });
   const sums = stdout.trim();
   if (!dryRun && (code !== 0 || !sums)) {
     die(`could not fingerprint ${remoteDb} on ${host}. Nothing was uploaded; the service` +
         ` is still stopped, so restart it manually if needed.`);
   }
-  return { sums, hasWal: sums.endsWith("-wal") };
+  const lines = sums.split("\n");
+  return { sums, sidecars: SIDECARS.filter((s) => lines.some((l) => l.endsWith(s))) };
 }
 
-// Move everything in a local copy's -wal into the main file, which is the only
-// file we upload. False if anything is left behind.
-function foldWal(localPath) {
+// A rollback journal starts with this magic while it still needs rolling back.
+// One that spans several attached databases ends with it as well.
+const JOURNAL_MAGIC = "d9d505f920a163d7";
+function journalState(localPath) {
+  const path = localPath + "-journal";
+  const bytes = existsSync(path) ? readFileSync(path) : Buffer.alloc(0);
+  const hot = bytes.subarray(0, 8).toString("hex") === JOURNAL_MAGIC;
+  return { hot, shared: hot && bytes.subarray(-8).toString("hex") === JOURNAL_MAGIC };
+}
+
+// Let SQLite recover a local copy from its sidecars, so that the main file - the
+// only file we upload - is complete: roll back a half-written transaction, then
+// move everything in the -wal across. False if anything is left behind.
+function settle(localPath) {
   try {
     const db = new Database(localPath, { readwrite: true, create: false });
     try {
+      db.query("SELECT count(*) FROM sqlite_master").get(); // the first read rolls back
       if (db.query("PRAGMA wal_checkpoint(TRUNCATE)").get().busy !== 0) return false;
     } finally { db.close(); }
   } catch (e) {
@@ -116,7 +134,7 @@ function foldWal(localPath) {
     return false;
   }
   const wal = localPath + "-wal";
-  return !existsSync(wal) || statSync(wal).size === 0;
+  return !(existsSync(wal) && statSync(wal).size > 0) && !journalState(localPath).hot;
 }
 
 // PRAGMA integrity_check on a local copy - must be "ok" before we upload it.
@@ -194,30 +212,37 @@ async function edit(name, { dryRun, yes }) {
   step("Fingerprint the remote database (guard against a service that didn't stop)");
   const before = await remoteFingerprint(p.host, p.remoteDb, dryRun);
   console.log(`  ${C.dim}${before.sums || "(dry-run)"}${C.reset}`);
-  if (before.hasWal) {
-    console.log(`  ${C.yellow}note:${C.reset} the service left data in ${p.remoteDb}-wal; it is backed up and` +
-                ` downloaded too, so its commits are kept.`);
+  for (const s of before.sidecars) {
+    console.log(`  ${C.yellow}note:${C.reset} the service left data in ${p.remoteDb}${s}; it is backed up and` +
+                ` downloaded with the database.`);
   }
 
   step("Back up the remote original");
   const asRoot = sudo ? "sudo " : "";
-  const remoteWal = p.remoteDb + "-wal";
   await run(["ssh", p.host,
-    `${asRoot}cp -p ${shQuote(p.remoteDb)} ${shQuote(remoteBak)} && ` +
-    `if [ -s ${shQuote(remoteWal)} ]; then ${asRoot}cp -p ${shQuote(remoteWal)} ${shQuote(remoteBak + "-wal")}; fi`],
+    `${asRoot}cp -p ${shQuote(p.remoteDb)} ${shQuote(remoteBak)}` +
+    SIDECARS.map((s) => ` && if [ -s ${shQuote(p.remoteDb + s)} ]; then ` +
+      `${asRoot}cp -p ${shQuote(p.remoteDb + s)} ${shQuote(remoteBak + s)}; fi`).join("")],
     { dryRun });
 
   step("Download the database");
   await run(["scp", `${p.host}:${p.remoteDb}`, copy], { dryRun });
   if (dryRun) {
-    console.log(`  ${C.dim}(dry-run: would also download ${remoteWal} if it holds data)${C.reset}`);
-  } else if (before.hasWal) {
-    await run(["scp", `${p.host}:${remoteWal}`, `${copy}-wal`]);
-    if (!foldWal(copy)) {
-      die(`could not merge ${copy}-wal into ${copy}. NOT continuing without those commits.` +
+    console.log(`  ${C.dim}(dry-run: would also download its ${SIDECARS.join(" / ")} if they hold data)${C.reset}`);
+  } else if (before.sidecars.length) {
+    for (const s of before.sidecars) await run(["scp", `${p.host}:${p.remoteDb}${s}`, copy + s]);
+    if (journalState(copy).shared) {
+      // Whether to roll back depends on a file that names the other databases,
+      // and SQLite needs it at its original path. Only the server can do that.
+      die(`${p.remoteDb}-journal belongs to a transaction across more than one database, which` +
+          ` can only be recovered on the server. The remote is untouched (backup at ${remoteBak});` +
+          ` restart the service so it recovers them, stop it cleanly, and try again.`);
+    }
+    if (!settle(copy)) {
+      die(`could not recover ${copy} from its ${before.sidecars.join(" and ")}. NOT continuing without that data.` +
           ` The remote is untouched (backup at ${remoteBak}); restart the service manually if needed.`);
     }
-    console.log(`  ${C.green}merged the -wal into the copy${C.reset}`);
+    console.log(`  ${C.green}recovered the copy using its ${before.sidecars.join(" and ")}${C.reset}`);
   }
 
   step("Open the workbench (read / write) on the copy");
@@ -226,8 +251,8 @@ async function edit(name, { dryRun, yes }) {
   step("Verify the edited copy (PRAGMA integrity_check)");
   if (dryRun) {
     console.log(`  ${C.dim}(dry-run: would run integrity_check on ${copy})${C.reset}`);
-  } else if (!foldWal(copy)) {
-    die(`some edits are still in ${copy}-wal (is the copy open elsewhere?). NOT uploading.` +
+  } else if (!settle(copy)) {
+    die(`some edits are not in the main file of ${copy} yet (is the copy open elsewhere?). NOT uploading.` +
         ` The remote is untouched (backup at ${remoteBak}); restart the service manually if needed.`);
   } else if (!integrityOk(copy)) {
     die(`integrity_check FAILED on ${copy}. NOT uploading. The remote is untouched` +
@@ -249,15 +274,15 @@ async function edit(name, { dryRun, yes }) {
     return console.log(`  aborted before upload. Remote untouched; your edited copy is at ${copy}.`);
   }
 
-  step("Upload (remove stale WAL sidecars, then replace the file)");
-  // The -wal's commits are already in the copy, and the re-check above proved it
-  // hasn't changed since. Removing it stops it being replayed over the new file.
-  const rmWal = `rm -f ${shQuote(p.remoteDb + "-wal")} ${shQuote(p.remoteDb + "-shm")}`;
+  step("Upload (remove the old sidecars, then replace the file)");
+  // The copy was already recovered from the sidecars, and the re-check above proved
+  // they haven't changed since. Left in place, SQLite would apply them to the new file.
+  const rmSidecars = `rm -f ${[...SIDECARS, "-shm"].map((s) => shQuote(p.remoteDb + s)).join(" ")}`;
   // Stage into the ssh user's home first: a failed transfer then leaves the live
-  // database and its -wal alone. `cp` over the original keeps its owner/perms.
+  // database and its sidecars alone. `cp` over the original keeps its owner/perms.
   await run(["scp", copy, `${p.host}:${staging}`], { dryRun });
   await run(["ssh", p.host,
-    `${asRoot}${rmWal} && ${asRoot}cp ${shQuote(staging)} ${shQuote(p.remoteDb)} && rm -f ${shQuote(staging)}`],
+    `${asRoot}${rmSidecars} && ${asRoot}cp ${shQuote(staging)} ${shQuote(p.remoteDb)} && rm -f ${shQuote(staging)}`],
     { dryRun });
 
   step("Restart the service");

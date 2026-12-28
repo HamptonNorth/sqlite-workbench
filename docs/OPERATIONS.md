@@ -51,8 +51,8 @@ file operations (backup and replace) then run via `sudo`: the new file is staged
 into your home dir and `sudo cp`'d over the original, which keeps the original's
 owner and permissions. Without `"sudo": true` you'll get `cp: … Permission denied` on upload.
 
-`remoteDb` must be the real file, not a symlink: SQLite keeps the `-wal` beside
-the real file, so the edit flow refuses a symlink rather than miss it.
+`remoteDb` must be the real file, not a symlink: SQLite keeps the `-wal` and
+`-journal` beside the real file, so the edit flow refuses a symlink rather than miss them.
 
 Registry resolution order: `$SWB_PROJECTS`, then `./projects.json`, then
 `~/.config/sqlite-workbench/projects.json`.
@@ -121,24 +121,28 @@ Steps (each printed; destructive ones ask to confirm — `--yes` skips prompts):
 
 1. **Stop the service** (`stop` from the registry).
 2. **Fingerprint** the remote DB (`sha256sum`) — the guard for step 8 — and its
-   `-wal`, if that holds data. A service that was killed, or that never closed
-   its connection, leaves committed rows there that the main file doesn't have.
+   `-wal` and `-journal`, if they hold data. After a service is killed, the `-wal`
+   can have committed rows that the main file lacks, and the `-journal` the
+   original pages of a transaction that was only half written.
 3. **Back up the remote original** → `…/app.sqlite.bak-<timestamp>` on the server,
-   plus `…bak-<timestamp>-wal` if there was WAL data. Keep the two together.
-4. **Download** → `data/myapp-edit-<timestamp>.sqlite`. WAL data is downloaded too
-   and merged into the copy, so you edit the database with every commit in it. If
-   it can't be merged, the script stops.
+   plus `…bak-<timestamp>-wal` or `-journal` if those held data. Keep them together.
+4. **Download** → `data/myapp-edit-<timestamp>.sqlite`. A `-wal` or
+   `-journal` with data is downloaded too, and SQLite recovers the copy with it as
+   the service would have: commits are kept, a half-written transaction is rolled
+   back. If that fails, the script stops. It also stops at a `-journal` shared by
+   several attached databases, which only the server can recover: restart the
+   service, stop it cleanly, and try again.
 5. **Open the workbench `--write`** on the copy. Edit in the browser — dry-run to
    see the row count, then Commit (a snapshot is taken before each commit). When
    finished, come back to the terminal and **press Enter** to continue.
 6. **`PRAGMA integrity_check`** the edited copy, after checkpointing your edits
    into its main file. If either fails, the script **stops and does not upload** —
    the remote is untouched.
-7. **Re-fingerprint** the remote DB and its `-wal`. If it changed since step 2 (a service that
+7. **Re-fingerprint** the remote DB and those files. If it changed since step 2 (a service that
    didn't actually stop, or someone else editing), the script **refuses to
    upload** rather than clobber those changes.
 8. **Upload**: `scp` the edited file to your home dir on the server, then remove the
-   old `-wal`/`-shm` (safe: their commits are in the edited file) and `cp` it into
+   old `-wal`/`-journal`/`-shm` (safe: the copy was recovered from them) and `cp` it into
    place. A transfer that fails part-way leaves the live database alone.
 9. **Restart the service** (`start`).
 
@@ -150,13 +154,14 @@ per-commit snapshots under `data/sql-snapshots/`.
   manually if needed (`ssh host '<start>'`); the pre-edit backup from step 3 is
   there too.
 - **After a bad upload**: stop the service, restore the backup and restart. Remove
-  the current sidecars first, and restore the backup's `-wal` if it has one:
+  the current sidecars first, and restore the backup's `-wal` or `-journal` if it has one:
 
   ```bash
   cd /srv/myapp/db
-  rm -f app.sqlite-wal app.sqlite-shm
+  rm -f app.sqlite-wal app.sqlite-journal app.sqlite-shm
   cp -p app.sqlite.bak-<ts> app.sqlite
   [ ! -f app.sqlite.bak-<ts>-wal ] || cp -p app.sqlite.bak-<ts>-wal app.sqlite-wal
+  [ ! -f app.sqlite.bak-<ts>-journal ] || cp -p app.sqlite.bak-<ts>-journal app.sqlite-journal
   ```
 - Prune old `.bak-*` files on the server periodically.
 
@@ -169,19 +174,20 @@ The scripts encode exactly this; run it yourself if you prefer.
 ```bash
 DB=/srv/myapp/db/app.sqlite ; H=user@server.example.com ; TS=$(date +%Y%m%dT%H%M%S)
 ssh $H "sudo systemctl stop myapp"
-ssh $H "ls -l $DB*; sha256sum $DB $DB-wal"   # note these (no -wal is fine)
+ssh $H "ls -l $DB*; sha256sum $DB $DB-wal $DB-journal"   # note these (only $DB must exist)
 ssh $H "cp -p $DB $DB.bak-$TS"               # backup
 scp $H:$DB ./data/myapp-$TS.sqlite            # download
-# Only if $DB-wal exists and isn't empty - it holds commits the main file lacks:
+# Only if $DB-wal (or $DB-journal) exists and isn't empty - the main file is
+# incomplete without it. Same again with -journal in place of -wal:
 ssh $H "cp -p $DB-wal $DB.bak-$TS-wal"
 scp $H:$DB-wal ./data/myapp-$TS.sqlite-wal
 bun run bin/cli.js ./data/myapp-$TS.sqlite --write   # edit, then Ctrl+C
 # Put everything in the main file; must print busy: 0
 bun -e 'import{Database}from"bun:sqlite";const d=new Database(process.argv[1]);console.log(d.query("PRAGMA wal_checkpoint(TRUNCATE)").get())' ./data/myapp-$TS.sqlite
 bun -e 'import{Database}from"bun:sqlite";const d=new Database(process.argv[1],{readonly:true});console.log(d.query("PRAGMA integrity_check").get())' ./data/myapp-$TS.sqlite
-ssh $H "sha256sum $DB $DB-wal"               # must match the earlier ones
+ssh $H "sha256sum $DB $DB-wal $DB-journal"   # must match the earlier ones
 scp ./data/myapp-$TS.sqlite $H:upload-$TS.sqlite   # upload, then swap in
-ssh $H "rm -f $DB-wal $DB-shm && cp upload-$TS.sqlite $DB && rm upload-$TS.sqlite"
+ssh $H "rm -f $DB-wal $DB-journal $DB-shm && cp upload-$TS.sqlite $DB && rm upload-$TS.sqlite"
 ssh $H "sudo systemctl start myapp"
 ```
 
@@ -195,10 +201,11 @@ ssh $H "sudo systemctl start myapp"
   push a file you haven't proven opens cleanly.
 - **The checksum guard** catches the classic failure: the service didn't really
   stop, wrote while you were editing, and your upload would erase those writes.
-- **The `-wal` is part of the database.** Unless the service closed its last
-  connection cleanly, recent commits can exist only there. It is fingerprinted,
-  backed up and downloaded with the main file.
-- **`-wal`/`-shm` removal on upload** stops an old write-ahead log being
+- **The `-wal` and `-journal` are part of the database.** Unless the service
+  closed its last connection cleanly, the main file can be missing commits or be
+  half written without them. They are fingerprinted, backed up and downloaded
+  with it.
+- **`-wal`/`-journal`/`-shm` removal on upload** stops an old log or journal being
   replayed on top of your new file (a corruption trap).
 - **Orchestration stays out of the tool.** The workbench never touches the
   network or your services; that keeps its security story simple and lets you

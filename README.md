@@ -207,8 +207,8 @@ bun run scripts/remote.js edit        <project>  # stop → download → edit �
 
 The scripts print every `ssh`/`scp` command, support `--dry-run`, and can emit a
 runnable bash script (`--script`) so you can read and run it by hand — trust
-nothing you haven't read. Guard rails: back up the remote original, keep commits
-that are still only in its `-wal`, verify with
+nothing you haven't read. Guard rails: back up the remote original, recover
+what a killed service left in its `-wal` or `-journal`, verify with
 `PRAGMA integrity_check`, refuse to upload if the remote changed under you, and
 support service-owned databases via a per-project `"sudo": true`.
 

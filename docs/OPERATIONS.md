@@ -49,7 +49,10 @@ Add `"sudo": true` when the database is owned by a **service account** (typicall
 under `/opt` or `/var/lib`) so your ssh user can read but not overwrite it. The
 file operations (backup and replace) then run via `sudo`: the new file is staged
 into your home dir and `sudo cp`'d over the original, which keeps the original's
-owner and permissions. Without it you'll get `scp: … Permission denied` on upload.
+owner and permissions. Without `"sudo": true` you'll get `cp: … Permission denied` on upload.
+
+`remoteDb` must be the real file, not a symlink: SQLite keeps the `-wal` beside
+the real file, so the edit flow refuses a symlink rather than miss it.
 
 Registry resolution order: `$SWB_PROJECTS`, then `./projects.json`, then
 `~/.config/sqlite-workbench/projects.json`.
@@ -183,19 +186,26 @@ bun run scripts/remote.js edit myapp
 Steps (each printed; destructive ones ask to confirm — `--yes` skips prompts):
 
 1. **Stop the service** (`stop` from the registry).
-2. **Fingerprint** the remote DB (`sha256sum`) — the guard for step 8.
-3. **Back up the remote original** → `…/app.sqlite.bak-<timestamp>` on the server.
-4. **Download** → `data/myapp-edit-<timestamp>.sqlite`.
+2. **Fingerprint** the remote DB (`sha256sum`) — the guard for step 8 — and its
+   `-wal`, if that holds data. A service that was killed, or that never closed
+   its connection, leaves committed rows there that the main file doesn't have.
+3. **Back up the remote original** → `…/app.sqlite.bak-<timestamp>` on the server,
+   plus `…bak-<timestamp>-wal` if there was WAL data. Keep the two together.
+4. **Download** → `data/myapp-edit-<timestamp>.sqlite`. WAL data is downloaded too
+   and merged into the copy, so you edit the database with every commit in it. If
+   it can't be merged, the script stops.
 5. **Open the workbench `--write`** on the copy. Edit in the browser — dry-run to
    see the row count, then Commit (a snapshot is taken before each commit). When
    finished, come back to the terminal and **press Enter** to continue.
-6. **`PRAGMA integrity_check`** the edited copy. If it isn't `ok`, the script
-   **stops and does not upload** — the remote is untouched.
-7. **Re-fingerprint** the remote DB. If it changed since step 2 (a service that
+6. **`PRAGMA integrity_check`** the edited copy, after checkpointing your edits
+   into its main file. If either fails, the script **stops and does not upload** —
+   the remote is untouched.
+7. **Re-fingerprint** the remote DB and its `-wal`. If it changed since step 2 (a service that
    didn't actually stop, or someone else editing), the script **refuses to
    upload** rather than clobber those changes.
-8. **Upload**: remove stale `-wal`/`-shm` sidecars on the server (safe: service
-   is stopped), then `scp` the edited file into place.
+8. **Upload**: `scp` the edited file to your home dir on the server, then remove the
+   old `-wal`/`-shm` (safe: their commits are in the edited file) and `cp` it into
+   place. A transfer that fails part-way leaves the live database alone.
 9. **Restart the service** (`start`).
 
 At the end you get: the remote backup path, the local copy path, and the
@@ -205,8 +215,15 @@ per-commit snapshots under `data/sql-snapshots/`.
 - **Before upload** (steps 1–7): the remote is untouched. Restart the service
   manually if needed (`ssh host '<start>'`); the pre-edit backup from step 3 is
   there too.
-- **After a bad upload**: restore the backup and restart —
-  `ssh host 'cp -p /srv/myapp/db/app.sqlite.bak-<ts> /srv/myapp/db/app.sqlite && <start>'`.
+- **After a bad upload**: stop the service, restore the backup and restart. Remove
+  the current sidecars first, and restore the backup's `-wal` if it has one:
+
+  ```bash
+  cd /srv/myapp/db
+  rm -f app.sqlite-wal app.sqlite-shm
+  cp -p app.sqlite.bak-<ts> app.sqlite
+  [ ! -f app.sqlite.bak-<ts>-wal ] || cp -p app.sqlite.bak-<ts>-wal app.sqlite-wal
+  ```
 - Prune old `.bak-*` files on the server periodically.
 
 ---
@@ -218,14 +235,19 @@ The scripts encode exactly this; run it yourself if you prefer.
 ```bash
 DB=/srv/myapp/db/app.sqlite ; H=user@server.example.com ; TS=$(date +%Y%m%dT%H%M%S)
 ssh $H "sudo systemctl stop myapp"
-ssh $H "sha256sum $DB"                       # note this
+ssh $H "ls -l $DB*; sha256sum $DB $DB-wal"   # note these (no -wal is fine)
 ssh $H "cp -p $DB $DB.bak-$TS"               # backup
 scp $H:$DB ./data/myapp-$TS.sqlite            # download
+# Only if $DB-wal exists and isn't empty - it holds commits the main file lacks:
+ssh $H "cp -p $DB-wal $DB.bak-$TS-wal"
+scp $H:$DB-wal ./data/myapp-$TS.sqlite-wal
 bun run bin/cli.js ./data/myapp-$TS.sqlite --write   # edit, then Ctrl+C
+# Put everything in the main file; must print busy: 0
+bun -e 'import{Database}from"bun:sqlite";const d=new Database(process.argv[1]);console.log(d.query("PRAGMA wal_checkpoint(TRUNCATE)").get())' ./data/myapp-$TS.sqlite
 bun -e 'import{Database}from"bun:sqlite";const d=new Database(process.argv[1],{readonly:true});console.log(d.query("PRAGMA integrity_check").get())' ./data/myapp-$TS.sqlite
-ssh $H "sha256sum $DB"                       # must match the earlier one
-ssh $H "rm -f $DB-wal $DB-shm"               # drop stale WAL sidecars
-scp ./data/myapp-$TS.sqlite $H:$DB            # upload
+ssh $H "sha256sum $DB $DB-wal"               # must match the earlier ones
+scp ./data/myapp-$TS.sqlite $H:upload-$TS.sqlite   # upload, then swap in
+ssh $H "rm -f $DB-wal $DB-shm && cp upload-$TS.sqlite $DB && rm upload-$TS.sqlite"
 ssh $H "sudo systemctl start myapp"
 ```
 
@@ -239,7 +261,10 @@ ssh $H "sudo systemctl start myapp"
   push a file you haven't proven opens cleanly.
 - **The checksum guard** catches the classic failure: the service didn't really
   stop, wrote while you were editing, and your upload would erase those writes.
-- **Stale `-wal`/`-shm` removal on upload** stops an old write-ahead log being
+- **The `-wal` is part of the database.** Unless the service closed its last
+  connection cleanly, recent commits can exist only there. It is fingerprinted,
+  backed up and downloaded with the main file.
+- **`-wal`/`-shm` removal on upload** stops an old write-ahead log being
   replayed on top of your new file (a corruption trap).
 - **Orchestration stays out of the tool.** The workbench never touches your
   services, and uses the network only when you give it a `host:/path`. Then it runs

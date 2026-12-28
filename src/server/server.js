@@ -443,7 +443,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
           const started = Date.now();
           const result = await runCancellable(req, body.id, {
-            op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true, origins: canSwitch,
+            op: "run", dbPath: c.dbPath, sql: body.sql, params: body.params, commit: body.commit === true, origins: canSwitch,
             write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
           }, canKill);
           if (history && String(body.sql ?? "").trim()) {
@@ -515,7 +515,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           if (wrong) return wrong;
           srv.timeout(req, 0);
           return send(await runCancellable(req, body.id,
-            { op: "export", dbPath: conn.dbPath, sql: body.sql, format: body.format }, true));
+            { op: "export", dbPath: conn.dbPath, sql: body.sql, params: body.params, format: body.format }, true));
         }
 
         // ---- snippets (sidecar store) ----

@@ -254,6 +254,63 @@ test("history is kept in the tab, searchable, and reopens without running", asyn
   expect([el._tabs.length, runs, $(".history")]).toEqual([2, 4, null]);
 });
 
+test("a query with :id asks for its value, and remembers it for next time", async () => {
+  const { el, sent, settle, $, type, ctrlEnter, button } = await mount();
+  const fill = async (i, text) => {
+    const box = el.shadowRoot.querySelectorAll(".ask textarea")[i];
+    box.value = text;
+    box.dispatchEvent(new window.Event("input"));
+    await settle();
+  };
+  const enter = async () => {
+    $(".ask textarea").dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await settle();
+  };
+  const run = () => $(".ask .btn.primary");
+
+  await type("UPDATE t SET note = :note WHERE id = :id");
+  await ctrlEnter();
+  expect(run().disabled).toBe(true);
+  await fill(0, "007");
+  await enter();                                  // :id is still missing
+  expect(sent).toEqual([]);
+  await fill(1, "42");
+  await enter();
+  expect($(".ask")).toBeNull();
+  expect(sent[0].params).toEqual({ ":note": "007", ":id": 42 });
+  expect($(".usedvalues").textContent).toBe("With :note = '007', :id = 42");
+
+  $(".btn.commit").click();                       // what was previewed, without asking again
+  await settle();
+  expect($(".ask")).toBeNull();
+  expect(sent[1]).toMatchObject({ commit: true, params: { ":note": "007", ":id": 42 } });
+
+  await ctrlEnter();
+  expect([...el.shadowRoot.querySelectorAll(".ask textarea")].map((t) => t.value)).toEqual(["007", "42"]);
+  button("Cancel").click();
+  await settle();
+  expect([$(".ask"), sent.length]).toEqual([null, 2]);
+});
+
+test("exporting uses the values the query ran with", async () => {
+  const seen = [];
+  const { el, settle, $, type, ctrlEnter, button } = await mount({
+    "/run": (body) => { seen.push(["run", body.params]); return read(["a"], [[1]], { capped: true, rowCount: 2 }); },
+    "/export": (body) => { seen.push(["export", body.params]); return answer({ error: "stop here" }, false); },
+  });
+  await type("SELECT * FROM t WHERE id > ?");
+  await ctrlEnter();
+  $(".ask textarea").value = "5";
+  $(".ask textarea").dispatchEvent(new window.Event("input"));
+  await settle();
+  $(".ask .btn.primary").click();
+  await settle();
+  button("Export CSV").click();
+  await settle();
+  expect(seen).toEqual([["run", { "?1": 5 }], ["export", { "?1": 5 }]]);
+  expect(el._result.params).toEqual({ "?1": 5 });
+});
+
 // ---- editing cells, plans and snapshots ---------------------------------------
 const CATALOG = { tables: { t: { type: "table", columns: [{ name: "id", type: "INTEGER", pk: true }, { name: "note", type: "TEXT" }] } } };
 async function editable(replies = {}) {

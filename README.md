@@ -12,6 +12,7 @@ needs is the SQLite file.
 sqlite-workbench ./app.db                 # → http://127.0.0.1:9999, read-only
 sqlite-workbench ./app.db --write         # opt in to editing
 sqlite-workbench ./app.db --port 8080 --host 127.0.0.1
+sqlite-workbench myserver:/srv/app.db     # on a machine you reach with ssh
 ```
 
 > **Scope: SQLite only.** No Postgres/MySQL — the core safety guarantee below is
@@ -101,6 +102,8 @@ usual, so it can be copied to a Linux server with the same type of CPU and no Bu
 
 ```
 sqlite-workbench <db.sqlite> [options]
+sqlite-workbench <host>:<path> [options]     a database on a machine you can reach with
+                                             "ssh <host>", with the workbench installed
 
 Options:
   --app                open in a window of its own, and stop when it closes (Linux)
@@ -122,6 +125,9 @@ Options:
   --token              refuse anyone without the secret in the printed address, for a
                        server that other people can log in to. On by itself when
                        started over SSH; --no-token turns that off
+  --remote-bin <path>  with <host>:<path>, where the workbench is on that machine,
+                       if it isn't on the PATH
+  --no-open            with <host>:<path>, only print the address
   -v, --version        show version
   -h, --help           show help
 ```
@@ -208,6 +214,16 @@ address. `--app` can't use it, because the browser's arguments aren't private.
 
 ## Supporting a remote database
 
+To work directly on the live file, name the machine as you would for `scp`:
+
+```bash
+sqlite-workbench myserver:/srv/myapp/app.db      # read-only, until you allow editing
+```
+
+It runs the workbench over there, tunnels its page here through your own `ssh`, and
+stops both ends on `Ctrl+C`. The workbench must be installed on that machine:
+[Working directly on the server](docs/OPERATIONS.md#working-directly-on-the-server).
+
 For the "stop the service, edit the live DB, put it back" case there's a thin,
 reviewable ops layer driven by a project registry — see
 **[docs/OPERATIONS.md](docs/OPERATIONS.md)**. In short:
@@ -252,6 +268,9 @@ Layout:
 bin/cli.js            # arg parsing → starts the server + friendly banner
 bin/compiled.js       # the same, as the entry point of the compiled app
 src/app/              # the app window and file dialogs (--app)
+src/remote/
+  connect.js          # starts the workbench on another machine and tunnels to it
+  cli.js              # sqlite-workbench host:/path, in the terminal
 src/server/
   core.js             # framework-agnostic request handlers (the safety core)
   sqlite.js           # bun:sqlite: ro/rw connections, snapshots, WAL check
@@ -288,6 +307,7 @@ src/client/
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/edit.test.js     # editing the right row, and restoring the right snapshot
+test/remote.test.js   # opening a remote database, with fake-ssh.js as the network
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests
 docs/OPERATIONS.md    # the remote-support runbook
 ```

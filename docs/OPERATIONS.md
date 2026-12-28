@@ -100,13 +100,52 @@ The copy is a point-in-time snapshot and may lag the last few writes — fine fo
 looking; **don't edit and upload it** (use `edit` for that). Delete the copy
 when you're done.
 
-_Alternative (live data):_ run the workbench on the server itself
-(`--host 127.0.0.1`) and SSH-tunnel the port:
-`ssh -L 9999:127.0.0.1:9999 host`. Add `--token`, and open the full address it prints,
-so that other accounts on that server can't use it. (Started from an SSH login, that is
-already the default.) This needs the tool present on the server —
-easiest as the compiled single binary. The download-a-copy flow above needs
-nothing installed remotely and is usually enough.
+To look at live data instead, see "Working directly on the server" below. The
+download-a-copy flow above needs nothing installed remotely and is usually enough.
+
+---
+
+## Working directly on the server
+
+```bash
+sqlite-workbench myserver:/srv/myapp/db/app.sqlite            # read-only
+sqlite-workbench myserver:/srv/myapp/db/app.sqlite --write    # editing on
+```
+
+This opens the **live file**, not a copy, and doesn't stop the service. It runs the
+workbench on the server, next to the database, tunnels its port here over SSH and
+opens the page in your browser. `Ctrl+C` stops both ends. If the connection drops,
+the workbench on the server stops by itself: at once when the server notices, and
+after ten minutes of silence at the latest.
+
+`myserver` is anything `ssh` accepts, including a name from `~/.ssh/config`. A path
+without a leading `/` starts at your home folder there.
+
+**What the server needs.** The same version of the workbench, on the `PATH` or in
+`~/.local/bin`. The compiled program needs no Bun, but does need Linux and the same
+type of CPU as the computer that built it:
+
+```bash
+bun run build
+ssh myserver mkdir -p .local/bin && scp dist/sqlite-workbench myserver:.local/bin/
+```
+
+If it is somewhere else, say where with `--remote-bin`.
+
+**Signing in.** It uses your own `ssh`, with your config, keys and agent, and never
+asks for a password or passphrase. If `ssh myserver` works without typing one, so does
+this. Load a key that has a passphrase with `ssh-add` first.
+
+**Who owns the file.** The workbench runs as your SSH login. If a service account owns
+the database, your login can usually only read it, and in WAL mode only while the app
+is running. To edit, sign in as an account that may write to both the file and its
+folder, or use the guarded flow below with `"sudo": true`.
+
+**Who can reach it.** The port is only open on `127.0.0.1` at both ends, and needs the
+secret in the printed address (see the README), so other accounts can't use it.
+
+By hand, it is `sqlite-workbench app.sqlite --token` on the server, and
+`ssh -L 9999:127.0.0.1:9999 myserver` here. Then open the full address it printed.
 
 ---
 
@@ -177,6 +216,7 @@ ssh $H "sudo systemctl start myapp"
   stop, wrote while you were editing, and your upload would erase those writes.
 - **Stale `-wal`/`-shm` removal on upload** stops an old write-ahead log being
   replayed on top of your new file (a corruption trap).
-- **Orchestration stays out of the tool.** The workbench never touches the
-  network or your services; that keeps its security story simple and lets you
-  read/adapt the ops glue here.
+- **Orchestration stays out of the tool.** The workbench never touches your
+  services, and uses the network only when you give it a `host:/path`. Then it runs
+  your own `ssh`, and nothing else. That keeps its security story simple and lets
+  you read/adapt the ops glue here.

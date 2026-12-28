@@ -139,14 +139,17 @@ describe("sqlite-workbench host:/path", () => {
     it(`opens the page, and ${signal} leaves nothing running`, async () => {
       program("xdg-open", `printf %s "$1" > "${dir}/opened"`);
       rmSync(join(dir, "opened"), { force: true });
-      const cli = start(["nuc:app.db"], { DISPLAY: ":none", PATH: `${join(dir, "bin")}:${process.env.PATH}` });
+      writeFileSync(join(dir, "projects.json"), JSON.stringify({ colours: { nuc: "#c00" } }));
+      const cli = start(["me@nuc:app.db"], { SWB_PROJECTS: join(dir, "projects.json"), DISPLAY: ":none", PATH: `${join(dir, "bin")}:${process.env.PATH}` });
       let text = "";
       for await (const chunk of cli.stdout) { text += new TextDecoder().decode(chunk); if (text.includes("Ctrl+C")) break; }
       const address = text.match(/Open +(\S+)/)[1];
+      const link = new URLSearchParams(new URL(address).hash.slice(1));
+      expect([link.get("server"), link.get("colour")]).toEqual(["nuc", "#c00"]);
       if (process.platform === "linux") {
         while (!existsSync(join(dir, "opened"))) await Bun.sleep(20);
         const opened = readFileSync(join(dir, "opened"), "utf8");
-        expect(opened).not.toContain(address.split("=")[1]);
+        expect(opened).not.toContain(link.get("token"));
         expect((await fetch(opened, { redirect: "manual" })).headers.get("location")).toBe(address);
         expect(await fetch(opened).then(() => true, () => false)).toBe(false);   // good for one visit
       }

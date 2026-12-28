@@ -197,6 +197,8 @@ address. `--app` can't use it, because the browser's arguments aren't private.
 - **History**: search every statement you've run and reopen one in a new tab. It
   lasts until the browser tab closes; `--history` keeps the last 1,000 in the
   sidecar instead. SQL can contain personal data, which is why that's opt-in.
+- **Which computer you're on**: the header names it, and each server can have its own
+  background colour. See [A colour for each server](docs/OPERATIONS.md#a-colour-for-each-server).
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
   statements, named after the database and headed with its full path.

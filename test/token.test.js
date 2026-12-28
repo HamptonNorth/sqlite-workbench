@@ -2,7 +2,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_HEADER } from "../src/server/guard.js";
@@ -119,7 +119,13 @@ describe("when there is a secret", () => {
   });
 
   it("won't be passed to the app window's browser, whose arguments anyone can read", async () => {
-    const app = spawn(["--app", "--token", db]);
+    // Without a terminal the app shows its errors in a dialog, which waits for someone
+    // to press OK. So nothing but stand-ins on the PATH.
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    for (const name of ["kdialog", "zenity"]) writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/shown"\n`, { mode: 0o755 });
+    const app = spawn(["--app", "--token", db], { PATH: bin });
     expect(await app.exited).toBe(1);
+    expect(readFileSync(join(dir, "shown"), "utf8")).toContain("--app can't be combined with --token");
   });
 });

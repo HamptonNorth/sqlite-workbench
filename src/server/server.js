@@ -4,13 +4,14 @@
 // logic lives in core.js as plain functions, and this file just maps HTTP to
 // those. No web framework, so a future Node port stays cheap.
 
+import { hostname } from "node:os";
 import { readdirSync, existsSync, statSync, accessSync, constants } from "node:fs";
 import { resolve, join, basename, dirname, sep } from "node:path";
 import {
   handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
-import { loadProjects, getProject } from "./registry.js";
+import { colourOf, loadProjects, getProject } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
@@ -146,6 +147,8 @@ async function readJson(req) {
  *   opens a database over SSH, so the page can open the registry's projects. The page
  *   only names a project: it never sends a host or a path.
  * @param {string} [opts.options] how it was started, for the About box
+ * @param {boolean} [opts.overSsh] this was started over SSH, so whoever uses it is
+ *   on another computer
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
  * @param {string} [opts.token] secret every API request must carry (see guard.js).
@@ -154,7 +157,7 @@ async function readJson(req) {
  *   each time that changes. For the app, which quits when its window closes.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  history = false, queryTimeoutMs = 30_000, allowHosts = [], token, onPages, canSwitch = false, chooseFile, connectRemote, onSwitch, options = "" } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [], token, onPages, canSwitch = false, chooseFile, connectRemote, onSwitch, overSsh = false, options = "" } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
@@ -213,6 +216,14 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
   }
 
   const currentDb = () => remote?.database ?? { name: basename(conn.dbPath), path: conn.dbPath };
+
+  // Which computer the database is on, for the page to name and colour itself by.
+  // Started over SSH, this one is a server too, whatever tunnel the page came through.
+  const place = () => {
+    if (remote) return { name: remote.server, remote: true, colour: colourOf(remote.server) };
+    const name = hostname();
+    return { name, remote: overSsh, colour: colourOf(overSsh ? name : "local") };
+  };
 
   async function openProject(name) {
     const project = getProject(name);
@@ -274,10 +285,10 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         if (route === "/capabilities") {
           if (remote) {
             srv.timeout(req, 0);
-            return json({ ...await remote.capabilities(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
+            return json({ ...await remote.capabilities(), place: place(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
           }
           const w = canWrite(req);
-          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs, history, app: !!onPages,
+          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), place: place(), persistTabs, history, app: !!onPages,
             canSwitch, canOpen: !!chooseFile });
         }
 

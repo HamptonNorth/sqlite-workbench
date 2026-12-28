@@ -206,14 +206,15 @@ const sqlite = connection.sqlite; // for the banner below
 
 // Started over SSH means this is probably a server with other accounts on it, and any
 // of them can reach 127.0.0.1. Made here and only printed: arguments aren't private.
-const token = values.token || (process.env.SSH_CONNECTION && !values.app && !values["no-token"]) ? newToken() : undefined;
+const overSsh = Boolean(process.env.SSH_CONNECTION);
+const token = values.token || (overSsh && !values.app && !values["no-token"]) ? newToken() : undefined;
 
 let pages = 0; // open in the app window
 // On your own computer the page can switch to read/write and open any database.
 // Not once other people may be using it, through the network or a proxy.
 const personal = ["127.0.0.1", "localhost", "::1"].includes(host) && !values["allow-host"].length;
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"], token,
+  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"], token, overSsh,
   onPages: values.app ? (n) => { pages = n; } : undefined,
   options: process.argv.slice(2).filter((a) => a.startsWith("-")).join(" ") || "none",
   onSwitch: values.app ? rememberDatabase : undefined,

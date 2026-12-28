@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar } from "../src/server/sidecar.js";
@@ -79,6 +79,24 @@ afterEach(async () => {
 });
 
 describe("opening a project", () => {
+  it("says which computer it is on, with the colour set for that in the registry", async () => {
+    connect = async () => fakeLink();
+    const place = async (server) => (await api("/capabilities", undefined, server)).place;
+    expect(await place()).toEqual({ name: hostname(), remote: false, colour: null });
+    await open();
+    expect(await place()).toEqual({ name: "nuc.example", remote: true, colour: null });
+    const registry = JSON.parse(readFileSync(process.env.SWB_PROJECTS, "utf8"));
+    writeFileSync(process.env.SWB_PROJECTS, JSON.stringify({ ...registry, colours: { local: "green", "nuc.example": "orange", "vps.example": 7 } }));
+    expect((await place()).colour).toBe("orange");             // no restart
+    await open("vps");
+    expect(await place()).toEqual({ name: "vps.example", remote: true, colour: null });
+    await api("/remote/disconnect", {});
+    expect((await place()).colour).toBe("green");
+    const shell = start(localDb, { overSsh: true });           // someone else's tunnel to it
+    try { expect(await place(shell)).toEqual({ name: hostname(), remote: true, colour: null }); }
+    finally { shell.stop(true); }
+  });
+
   it("shows the remote database, read-only, and commits an edit to it", async () => {
     const asked = [];
     connect = async ({ host, path }) => { asked.push([host, path]); return fakeLink(); };

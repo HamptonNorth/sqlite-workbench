@@ -20,7 +20,7 @@ beforeAll(() => {
   for (const key of ["window", "document", "Document", "HTMLElement", "customElements",
                      "CSSStyleSheet", "sessionStorage", "Element", "ShadowRoot",
                      "Node", "NodeFilter", "MutationObserver", "getComputedStyle", "requestAnimationFrame",
-                     "cancelAnimationFrame", "Event", "CustomEvent", "KeyboardEvent", "Text", "Range", "navigator", "fetch", "Blob", "URL"]) {
+                     "cancelAnimationFrame", "Event", "CustomEvent", "KeyboardEvent", "Text", "Range", "navigator", "fetch", "Blob", "URL", "CSS"]) {
     restore.push([key, globalThis[key]]);
     globalThis[key] = window[key];
   }
@@ -634,4 +634,57 @@ test("a dropped connection keeps your SQL and results, and Reconnect picks up ag
   at.dropped = true;                                   // found out by running something
   await ctrlEnter();
   expect(button("Back to the local database")).toBeDefined();
+});
+
+// ---- which computer you're on -----------------------------------------------
+const onServer = { name: "vps", remote: true, colour: null };
+async function mountAt(place) {
+  const m = await mount({ "/capabilities": () => ok({ database: { name: "app.db", path: "/x/app.db" }, place }) });
+  return { ...m, label: () => m.$(".place").textContent, colour: () => m.el.style.getPropertyValue("--place") };
+}
+
+test("the page names the computer and takes its colour", async () => {
+  const live = await mountAt({ ...onServer, colour: "red" });
+  expect([live.label(), live.colour()]).toEqual(["vps", "red"]);
+  expect(document.title).toBe("vps: app.db - SQLite Workbench");
+  live.el.remove();
+  const here = await mountAt({ name: "desk", remote: false, colour: null });
+  expect([here.label(), here.colour()]).toEqual(["desk (local)", ""]);
+  expect(document.title).toBe("app.db - SQLite Workbench");
+  here.el.remove();
+  expect((await mountAt({ name: "desk", remote: false, colour: "green" })).colour()).toBe("green");
+});
+
+test("a server without a usable colour still doesn't look like this computer", async () => {
+  const none = await mountAt(onServer);
+  expect(none.colour()).toBe("#d97706");
+  none.el.remove();
+  const supports = CSS.supports;
+  CSS.supports = () => false;              // happy-dom's accepts anything
+  try { expect((await mountAt({ ...onServer, colour: "rde" })).colour()).toBe("#d97706"); }
+  finally { CSS.supports = supports; }
+});
+
+test("the colour follows the connection, there and back", async () => {
+  const local = { name: "desk", remote: false, colour: null };
+  let place = local;
+  const { el, settle } = await mount({
+    "/capabilities": () => ok({ database: { name: "app.db", path: "/x/app.db" }, place }),
+    "/remote/connect": () => { place = { ...onServer, colour: "red" }; return ok({ database: { name: "vps: app.db" } }); },
+    "/remote/disconnect": () => { place = local; return ok({ database: { name: "app.db" } }); },
+  });
+  await el._openProject({ name: "vps" });
+  await settle();
+  expect(el.style.getPropertyValue("--place")).toBe("red");
+  await el._disconnect();
+  await settle();
+  expect(el.style.getPropertyValue("--place")).toBe("");
+});
+
+// Last, because the page remembers it from here on.
+test("a page served by another computer goes by the name and colour in its link", async () => {
+  window.location.hash = "#token=s3cret&server=nuc&colour=%23c00";
+  const m = await mountAt({ name: "box17", remote: true, colour: null });
+  expect(window.location.hash).toBe("");
+  expect([m.label(), m.colour()]).toEqual(["nuc", "#c00"]);
 });

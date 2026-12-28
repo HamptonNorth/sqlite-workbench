@@ -5,6 +5,7 @@
 
 import { request } from "node:http";
 import { posix } from "node:path";
+import { serverName } from "./registry.js";
 import { VERSION } from "./version.js";
 
 const refusal = (error, code) => ({ status: code === "db_changed" ? 409 : 502, body: { error, code } });
@@ -37,7 +38,7 @@ function call(url, { method, headers, body, signal }) {
  *   workbench at the other end can't be used from this page.
  */
 export async function openSession(project, link) {
-  const server = project.host.replace(/^.*@/, "");
+  const server = serverName(project.host);
   const lostSignal = new AbortController();
   const saving = new Set();   // requests that change data, still under way
   let lost = null;            // why the connection dropped, once it has
@@ -73,6 +74,7 @@ export async function openSession(project, link) {
 
   return {
     project: project.name,
+    server,
     database,
     get lost() { return lost; },
 

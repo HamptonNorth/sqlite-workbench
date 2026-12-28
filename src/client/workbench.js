@@ -117,21 +117,37 @@ function loadTabState() {
 // which browsers don't send, and is taken out of sight at once. sessionStorage, so a
 // reload keeps it, and each port has its own.
 const TOKEN_KEY = "sqlite-workbench.token";
+const PLACE_KEY = "sqlite-workbench.place";
 let token = null;
+// With it, from "sqlite-workbench host:/path", may come what that computer calls the
+// server and its colour there: { name, remote, colour }.
+let linkPlace = null;
 
 function takeToken() {
-  const given = new URLSearchParams(window.location.hash.slice(1)).get("token");
+  const link = new URLSearchParams(window.location.hash.slice(1)), given = link.get("token");
   if (given) {
     token = given;
-    try { sessionStorage.setItem(TOKEN_KEY, given); } catch { /* lasts until a reload */ }
+    linkPlace = link.get("server") ? { name: link.get("server"), remote: true, colour: link.get("colour") } : null;
+    try {
+      sessionStorage.setItem(TOKEN_KEY, given);
+      sessionStorage.setItem(PLACE_KEY, JSON.stringify(linkPlace));
+    } catch { /* lasts until a reload */ }
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     return true;
   }
-  try { token ??= sessionStorage.getItem(TOKEN_KEY); } catch { /* none */ }
+  try {
+    token ??= sessionStorage.getItem(TOKEN_KEY);
+    linkPlace ??= JSON.parse(sessionStorage.getItem(PLACE_KEY));
+  } catch { /* none */ }
   return false;
 }
 
 const withToken = (headers = {}) => (token ? { ...headers, "x-workbench-token": token } : headers);
+
+// A server always has a colour, so that it can't pass for this computer.
+const SERVER_COLOUR = "#d97706";
+const placeColour = (place) =>
+  (place?.colour && CSS.supports("color", place.colour) ? place.colour : place?.remote ? SERVER_COLOUR : null);
 
 class SqlWorkbench extends LitElement {
   static properties = {
@@ -156,6 +172,7 @@ class SqlWorkbench extends LitElement {
     _projectInfo: { state: true },// a remote project shown in the "how to" modal | null
     _projectError: { state: true }, // why it could not be opened, in that modal | null
     _remote:   { state: true },   // { project, server, lost } when the open database is on a server | null
+    _place:    { state: true },   // { name, remote, colour } the computer the open database is on | null
     _connecting: { state: true }, // { name, cancelling } the project being opened | null
     _scripts:  { state: true },   // { investigate?, edit? } cached full scripts
     _scriptOpen:{ state: true },  // { investigate?:bool, edit?:bool }
@@ -204,7 +221,7 @@ class SqlWorkbench extends LitElement {
     this._canWrite = this._canSwitch = this._canOpen = false;
     this._databases = null;
     this._projectInfo = this._projectError = null;
-    this._remote = this._connecting = null;
+    this._remote = this._connecting = this._place = null;
     this._scripts = {};
     this._scriptOpen = {};
     this._version = "";
@@ -281,6 +298,8 @@ class SqlWorkbench extends LitElement {
 
   updated() {
     this._persist();
+    const colour = placeColour(this._place);
+    if (colour) this.style.setProperty("--place", colour); else this.style.removeProperty("--place");
     // Picking an entry isn't yet being connected to it: always show what is open.
     const menu = this.renderRoot.querySelector(".connect select");
     if (menu) menu.value = this._connectValue();
@@ -377,10 +396,13 @@ class SqlWorkbench extends LitElement {
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
       this._remote = caps.remote ?? null;
+      this._place = linkPlace ?? caps.place ?? null;
       this._watchRemote();
       this._persistTabs = !!caps.persistTabs;
       this._serverHistory = !!caps.history;
-      if (caps.database?.name) document.title = `${caps.database.name} - SQLite Workbench`;
+      // A project's database is already named after its server.
+      const on = this._place?.remote && !this._remote ? `${this._place.name}: ` : "";
+      if (caps.database?.name) document.title = `${on}${caps.database.name} - SQLite Workbench`;
       if (caps.app) this._holdWindow();
     } catch { this._canWrite = false; }
     await this._restoreTabs();
@@ -1127,6 +1149,8 @@ class SqlWorkbench extends LitElement {
       <section class="wb" style=${this._availH ? `height:${this._availH}px` : ""}>
         <div class="head">
           <h1>SQL workbench</h1>
+          ${this._place ? html`<span class="place" title=${this._place.remote ? `The database is on ${this._place.name}, not on this computer` : "The database is on this computer"}>${
+            this._place.name}${this._place.remote ? "" : " (local)"}</span>` : ""}
           ${this._version ? html`<button class="version" title="About: version, build date and details for looking into a problem" @click=${() => this._openAbout()}>v${this._version}</button>` : ""}
           <span class="badge ${this._canWrite ? "rw" : "ro"}">${this._canWrite ? "read / write" : "read-only"}</span>
           ${this._canSwitch ? html`<button class="link small" ?disabled=${this._busy} @click=${() => this._switchMode()}
@@ -1495,13 +1519,16 @@ class SqlWorkbench extends LitElement {
   static styles = css`
     :host {
       --border: #e5e7eb; --border-strong: #d1d5db;
-      --ink: #1f2937; --muted: #6b7280; --dim: #4b5563;
+      --ink: #1f2937; --muted: #596170; --dim: #4b5563;
       --slate: #1e293b; --slate-hover: #334155;
       --indigo-bg: #eef2ff; --indigo-border: #c7d2fe; --indigo-ink: #3730a3;
       --amber-bg: #fef3c7; --amber-border: #fcd34d; --amber-ink: #92400e; --amber: #d97706;
+      /* --place is the connection's colour, if it has one: a strip along the top, and a
+         tint light enough to read on. White tinted with white is white. */
+      --page: color-mix(in srgb, var(--place, #fff) 18%, #fff);
       display: block; height: 100vh; overflow: hidden;
       font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-      color: var(--ink); font-size: 14px; background: #fff;
+      color: var(--ink); font-size: 14px; background: var(--page);
     }
     * { box-sizing: border-box; }
     button { font: inherit; cursor: pointer; }
@@ -1509,7 +1536,8 @@ class SqlWorkbench extends LitElement {
     .muted { color: var(--muted); font-size: 12px; }
     .mono, .sql, .ddl, .cellfull, .results, .schema { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
-    .wb { display: flex; flex-direction: column; gap: 8px; height: 100vh; padding: 12px 16px; }
+    .wb { display: flex; flex-direction: column; gap: 8px; height: 100vh; padding: 12px 16px;
+      border-top: 6px solid var(--place, transparent); }
 
     .head { display: flex; align-items: baseline; gap: 12px; }
     .head h1 { font-size: 18px; font-weight: 600; margin: 0; }
@@ -1518,6 +1546,8 @@ class SqlWorkbench extends LitElement {
     .about dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
     .version:hover { color: var(--ink); text-decoration: underline dotted; }
     .version { border: 0; padding: 0; background: none; cursor: pointer; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
+    .place { font-size: 14px; font-weight: 600; padding: 1px 10px; border-radius: 6px; background: #fff;
+      border: 2px solid var(--place, var(--border-strong)); white-space: nowrap; }
     .badge { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid; }
     .badge.ro { background: #f3f4f6; color: var(--muted); border-color: var(--border-strong); }
     .badge.rw { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-border); }
@@ -1561,7 +1591,7 @@ class SqlWorkbench extends LitElement {
 
     .top { display: grid; grid-template-columns: 240px 1fr; gap: 12px; flex-shrink: 0; }
     /* min-height:0 so scrolling children scroll instead of stretching the row */
-    .side { border: 1px solid var(--border); border-radius: 6px; overflow: auto; min-height: 0; padding: 8px; }
+    .side { border: 1px solid var(--border); border-radius: 6px; overflow: auto; min-height: 0; padding: 8px; background: #fff; }
     .side h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
       margin: 0 0 4px; padding: 0 4px; font-weight: 600; }
     .side h2.mt { margin-top: 12px; }
@@ -1615,7 +1645,7 @@ class SqlWorkbench extends LitElement {
     div.sql:focus-within { border-color: #64748b; }
 
     .schemaview { border: 1px solid var(--indigo-border); border-radius: 0 0 6px 6px; flex: 1;
-      min-height: 0; overflow: auto; padding: 8px; background: rgba(238,242,255,.4); }
+      min-height: 0; overflow: auto; padding: 8px; background: #f8faff; }
     table.schema { width: 100%; font-size: 12px; border-collapse: collapse; margin-bottom: 8px; }
     table.schema th { text-align: left; color: var(--muted); border-bottom: 1px solid var(--border);
       padding: 4px 8px 4px 0; font-weight: 500; }

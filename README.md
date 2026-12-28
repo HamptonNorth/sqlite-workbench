@@ -207,7 +207,8 @@ bun run scripts/remote.js edit        <project>  # stop → download → edit �
 
 The scripts print every `ssh`/`scp` command, support `--dry-run`, and can emit a
 runnable bash script (`--script`) so you can read and run it by hand — trust
-nothing you haven't read. Guard rails: back up the remote original, verify with
+nothing you haven't read. Guard rails: back up the remote original, keep commits
+that are still only in its `-wal`, verify with
 `PRAGMA integrity_check`, refuse to upload if the remote changed under you, and
 support service-owned databases via a per-project `"sudo": true`.
 
@@ -274,6 +275,7 @@ src/client/
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/edit.test.js     # editing the right row, and restoring the right snapshot
+test/remote.test.js   # the remote edit flow, against a stand-in ssh and scp
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests
 docs/OPERATIONS.md    # the remote-support runbook
 ```

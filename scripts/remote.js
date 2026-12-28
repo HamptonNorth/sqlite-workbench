@@ -14,7 +14,7 @@
 // changed under you (a service that didn't actually stop) can't be clobbered.
 
 import { Database } from "bun:sqlite";
-import { mkdirSync, existsSync, readFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, statSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { homedir } from "node:os";
 import { projectScript } from "../src/server/opsplan.js";
@@ -84,10 +84,39 @@ function confirm(question, { yes = false } = {}) {
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 
-// sha256 of a file on the remote host (first whitespace field of sha256sum).
-async function remoteSha(p, host, remoteDb, dryRun) {
-  const { stdout } = await run(["ssh", host, `sha256sum ${shQuote(remoteDb)}`], { dryRun, capture: true, allowFail: true });
-  return stdout.trim().split(/\s+/)[0] || null;
+// sha256sum output for the remote database and, when it holds data, its -wal: a
+// service that was killed (or never closed its connection) leaves committed rows
+// there that the main file doesn't have. Any failure stops the flow - "couldn't
+// look" must never read as "no WAL". A symlink is refused because SQLite keeps
+// the -wal beside the file it points to, where we wouldn't find it.
+async function remoteFingerprint(host, remoteDb, dryRun) {
+  const db = shQuote(remoteDb), wal = shQuote(remoteDb + "-wal");
+  const { code, stdout } = await run(["ssh", host,
+    `if [ -L ${db} ]; then echo "remoteDb is a symlink; use the path of the real file" >&2; exit 1; fi; ` +
+    `sha256sum ${db} && if [ -s ${wal} ]; then sha256sum ${wal}; fi`],
+    { dryRun, capture: true, allowFail: true });
+  const sums = stdout.trim();
+  if (!dryRun && (code !== 0 || !sums)) {
+    die(`could not fingerprint ${remoteDb} on ${host}. Nothing was uploaded; the service` +
+        ` is still stopped, so restart it manually if needed.`);
+  }
+  return { sums, hasWal: sums.endsWith("-wal") };
+}
+
+// Move everything in a local copy's -wal into the main file, which is the only
+// file we upload. False if anything is left behind.
+function foldWal(localPath) {
+  try {
+    const db = new Database(localPath, { readwrite: true, create: false });
+    try {
+      if (db.query("PRAGMA wal_checkpoint(TRUNCATE)").get().busy !== 0) return false;
+    } finally { db.close(); }
+  } catch (e) {
+    console.error(`  ${e.message}`);
+    return false;
+  }
+  const wal = localPath + "-wal";
+  return !existsSync(wal) || statSync(wal).size === 0;
 }
 
 // PRAGMA integrity_check on a local copy - must be "ok" before we upload it.
@@ -163,15 +192,33 @@ async function edit(name, { dryRun, yes }) {
   await run(["ssh", p.host, p.stop], { dryRun });
 
   step("Fingerprint the remote database (guard against a service that didn't stop)");
-  const before = await remoteSha(p.remoteDb, p.host, p.remoteDb, dryRun);
-  console.log(`  ${C.dim}sha256 ${before ?? "(dry-run)"}${C.reset}`);
+  const before = await remoteFingerprint(p.host, p.remoteDb, dryRun);
+  console.log(`  ${C.dim}${before.sums || "(dry-run)"}${C.reset}`);
+  if (before.hasWal) {
+    console.log(`  ${C.yellow}note:${C.reset} the service left data in ${p.remoteDb}-wal; it is backed up and` +
+                ` downloaded too, so its commits are kept.`);
+  }
 
   step("Back up the remote original");
+  const asRoot = sudo ? "sudo " : "";
+  const remoteWal = p.remoteDb + "-wal";
   await run(["ssh", p.host,
-    `${sudo ? "sudo " : ""}cp -p ${shQuote(p.remoteDb)} ${shQuote(remoteBak)}`], { dryRun });
+    `${asRoot}cp -p ${shQuote(p.remoteDb)} ${shQuote(remoteBak)} && ` +
+    `if [ -s ${shQuote(remoteWal)} ]; then ${asRoot}cp -p ${shQuote(remoteWal)} ${shQuote(remoteBak + "-wal")}; fi`],
+    { dryRun });
 
   step("Download the database");
   await run(["scp", `${p.host}:${p.remoteDb}`, copy], { dryRun });
+  if (dryRun) {
+    console.log(`  ${C.dim}(dry-run: would also download ${remoteWal} if it holds data)${C.reset}`);
+  } else if (before.hasWal) {
+    await run(["scp", `${p.host}:${remoteWal}`, `${copy}-wal`]);
+    if (!foldWal(copy)) {
+      die(`could not merge ${copy}-wal into ${copy}. NOT continuing without those commits.` +
+          ` The remote is untouched (backup at ${remoteBak}); restart the service manually if needed.`);
+    }
+    console.log(`  ${C.green}merged the -wal into the copy${C.reset}`);
+  }
 
   step("Open the workbench (read / write) on the copy");
   await editSession(copy, p.port, dryRun);
@@ -179,6 +226,9 @@ async function edit(name, { dryRun, yes }) {
   step("Verify the edited copy (PRAGMA integrity_check)");
   if (dryRun) {
     console.log(`  ${C.dim}(dry-run: would run integrity_check on ${copy})${C.reset}`);
+  } else if (!foldWal(copy)) {
+    die(`some edits are still in ${copy}-wal (is the copy open elsewhere?). NOT uploading.` +
+        ` The remote is untouched (backup at ${remoteBak}); restart the service manually if needed.`);
   } else if (!integrityOk(copy)) {
     die(`integrity_check FAILED on ${copy}. NOT uploading. The remote is untouched` +
         ` (backup at ${remoteBak}); restart the service manually if needed.`);
@@ -187,8 +237,8 @@ async function edit(name, { dryRun, yes }) {
   }
 
   step("Re-check the remote fingerprint (must be unchanged since download)");
-  const after = await remoteSha(p.remoteDb, p.host, p.remoteDb, dryRun);
-  if (!dryRun && before && after && before !== after) {
+  const after = await remoteFingerprint(p.host, p.remoteDb, dryRun);
+  if (before.sums !== after.sums) {
     die(`the remote database CHANGED since download (service still running?).\n` +
         `Refusing to upload and clobber those changes. Investigate; the remote is` +
         ` untouched (backup at ${remoteBak}).`);
@@ -200,20 +250,15 @@ async function edit(name, { dryRun, yes }) {
   }
 
   step("Upload (remove stale WAL sidecars, then replace the file)");
-  // Service is stopped, so removing stale -wal/-shm is safe and prevents an old
-  // WAL being replayed over the new file.
+  // The -wal's commits are already in the copy, and the re-check above proved it
+  // hasn't changed since. Removing it stops it being replayed over the new file.
   const rmWal = `rm -f ${shQuote(p.remoteDb + "-wal")} ${shQuote(p.remoteDb + "-shm")}`;
-  if (sudo) {
-    // Can't scp straight onto a service-owned file. Stage into home, then
-    // `sudo cp` over the original (preserving its owner/perms), then clean up.
-    await run(["scp", copy, `${p.host}:${staging}`], { dryRun });
-    await run(["ssh", p.host,
-      `sudo ${rmWal} && sudo cp ${shQuote(staging)} ${shQuote(p.remoteDb)} && rm -f ${shQuote(staging)}`],
-      { dryRun });
-  } else {
-    await run(["ssh", p.host, rmWal], { dryRun });
-    await run(["scp", copy, `${p.host}:${p.remoteDb}`], { dryRun });
-  }
+  // Stage into the ssh user's home first: a failed transfer then leaves the live
+  // database and its -wal alone. `cp` over the original keeps its owner/perms.
+  await run(["scp", copy, `${p.host}:${staging}`], { dryRun });
+  await run(["ssh", p.host,
+    `${asRoot}${rmWal} && ${asRoot}cp ${shQuote(staging)} ${shQuote(p.remoteDb)} && rm -f ${shQuote(staging)}`],
+    { dryRun });
 
   step("Restart the service");
   await run(["ssh", p.host, p.start], { dryRun });

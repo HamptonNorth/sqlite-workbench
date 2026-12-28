@@ -587,6 +587,14 @@ const PROJECTS = [{ name: "nuc", host: "me@nuc", remoteDb: "/srv/app.db" }, { na
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
 const failed = (status, body) => ({ ok: false, status, json: async () => body });
 
+test("a mistake in projects.json is shown, and stays while you work", async () => {
+  const { $, el, settle } = await mount({ "/databases": () => ok({ local: [], projects: [], projectsProblem: "None of the projects are used, because it isn't valid JSON." }) });
+  expect($(".banner.err").textContent).toContain("isn't valid JSON");
+  await el._check();                                         // clears its own messages, not this
+  await settle();
+  expect($(".banner.err").textContent).toContain("isn't valid JSON");
+});
+
 // The server's side: which database is open, and what /remote/connect answers.
 async function mountRemote({ connect, canConnect = true } = {}) {
   const at = { remote: null, asked: [] };

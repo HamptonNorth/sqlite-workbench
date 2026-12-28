@@ -3,9 +3,6 @@
 // auth stack. These are the definition of done for the core: the read-only
 // CONNECTION is the boundary, and the disguised-write-rejected test proves the
 // sniffer is not what's protecting the database.
-//
-// Slice 2 covers the read path. The rollback + snapshot tests arrive with the
-// write path in Slice 4.
 
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";

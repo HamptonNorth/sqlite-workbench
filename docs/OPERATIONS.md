@@ -27,19 +27,25 @@ Copy the example registry and fill it in:
 cp projects.example.json projects.json      # projects.json is git-ignored
 ```
 
-```jsonc
+```json
 {
   "projects": {
     "myapp": {
-      "host":     "user@server.example.com",         // anything ssh accepts
-      "remoteDb": "/srv/myapp/db/app.sqlite",     // path on the server
+      "host":     "user@server.example.com",
+      "remoteDb": "/srv/myapp/db/app.sqlite",
       "stop":     "sudo systemctl stop myapp",
       "start":    "sudo systemctl start myapp",
-      "port":     9999                            // local workbench port (optional)
+      "port":     9999
     }
   }
 }
 ```
+
+`host` is anything `ssh` accepts, `remoteDb` is the path on the server, and `port` is the
+local workbench port (optional).
+
+The file must be plain JSON: no `//` comments, and no comma after the last item. If it
+has a mistake, none of it is used, and the page says why.
 
 Point `remoteDb` at the file the **service actually opens** (check the systemd
 unit / app config) — there may be stale copies elsewhere on the box, and editing
@@ -59,16 +65,18 @@ Registry resolution order: `$SWB_PROJECTS`, then `./projects.json`, then
 The page always names the computer its database is on, next to the title. Give each one
 a background colour too, with `colours` beside `projects` in the same file:
 
-```jsonc
+```json
 {
   "colours": {
-    "local":   "seagreen",    // this computer
-    "nuc2023": "orange",      // what you type after "ssh", without any user@
+    "local":   "seagreen",
+    "nuc2023": "orange",
     "aph-vps": "red"
   },
   "projects": { }
 }
 ```
+
+`local` is this computer. The others are what you type after `ssh`, without any `user@`.
 
 Any CSS colour works, such as `"red"` or `"#c00"`. The strip along the top is that colour and
 the background a light tint of it. Reload the page to see a change. The colours also

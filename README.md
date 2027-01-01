@@ -12,6 +12,7 @@ needs is the SQLite file.
 sqlite-workbench ./app.db                 # → http://127.0.0.1:9999, read-only
 sqlite-workbench ./app.db --write         # opt in to editing
 sqlite-workbench ./app.db --port 8080 --host 127.0.0.1
+sqlite-workbench myserver:/srv/app.db     # on a machine you reach with ssh
 ```
 
 > **Scope: SQLite only.** No Postgres/MySQL — the core safety guarantee below is
@@ -101,6 +102,8 @@ usual, so it can be copied to a Linux server with the same type of CPU and no Bu
 
 ```
 sqlite-workbench <db.sqlite> [options]
+sqlite-workbench <host>:<path> [options]     a database on a machine you can reach with
+                                             "ssh <host>", with the workbench installed
 
 Options:
   --app                open in a window of its own, and stop when it closes (Linux)
@@ -119,9 +122,26 @@ Options:
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
                        behind a reverse proxy (repeatable; localhost and IP
                        addresses always work)
+  --token              refuse anyone without the secret in the printed address, for a
+                       server that other people can log in to. On by itself when
+                       started over SSH; --no-token turns that off
+  --remote-bin <path>  with <host>:<path>, where the workbench is on that machine,
+                       if it isn't on the PATH
+  --no-open            with <host>:<path>, only print the address
   -v, --version        show version
   -h, --help           show help
 ```
+
+### On a server other people can log in to
+
+The workbench has no login, and `127.0.0.1` on a server is open to every account on it.
+So when it is started over SSH, or with `--token`, it makes up a secret for that run and
+prints it in the address: `http://127.0.0.1:9999/#token=…`. Without the secret, every
+request for data is refused. Through a tunnel to another local port, change only the port.
+
+Each browser tab needs the full address once; reloading is fine. Scripts send the secret
+in an `x-workbench-token` header. It stops with the workbench, so a restart needs the new
+address. `--app` can't use it, because the browser's arguments aren't private.
 
 ## What the UI gives you
 
@@ -180,6 +200,8 @@ Options:
 - **History**: search every statement you've run and reopen one in a new tab. It
   lasts until the browser tab closes; `--history` keeps the last 1,000 in the
   sidecar instead. SQL can contain personal data, which is why that's opt-in.
+- **Which computer you're on**: the header names it, and each server can have its own
+  background colour. See [A colour for each server](docs/OPERATIONS.md#a-colour-for-each-server).
 - Read-only **schema tabs** (columns, indexes, FKs, `CREATE` statement).
 - **Document schema**: tick tables → download a Markdown file of their `CREATE`
   statements, named after the database and headed with its full path.
@@ -188,7 +210,8 @@ Options:
 - **Snippets**: saved queries, **per database**, shared across users, owner-only
   edit/delete.
 - **Connect to** selector: switch between local databases in the data dir, or
-  see the ops commands for a remote project. **Open…** beside it opens any SQLite
+  open a remote project's database over SSH
+  ([how](docs/OPERATIONS.md#open-a-project-from-the-menu)). **Open…** beside it opens any SQLite
   file on your computer (Linux desktop only, with kdialog or zenity).
 - **Allow editing** switches to read/write, and **Make read-only** back. A
   double-clicked cell offers it too.
@@ -196,6 +219,16 @@ Options:
   it across browser restarts too, in the sidecar.
 
 ## Supporting a remote database
+
+To work directly on the live file, name the machine as you would for `scp`:
+
+```bash
+sqlite-workbench myserver:/srv/myapp/app.db      # read-only, until you allow editing
+```
+
+It runs the workbench over there, tunnels its page here through your own `ssh`, and
+stops both ends on `Ctrl+C`. The workbench must be installed on that machine:
+[Working directly on the server](docs/OPERATIONS.md#working-directly-on-the-server).
 
 For the "stop the service, edit the live DB, put it back" case there's a thin,
 reviewable ops layer driven by a project registry — see
@@ -210,7 +243,8 @@ bun run scripts/remote.js edit        <project>  # stop → download → edit �
 
 The scripts print every `ssh`/`scp` command, support `--dry-run`, and can emit a
 runnable bash script (`--script`) so you can read and run it by hand — trust
-nothing you haven't read. Guard rails: back up the remote original, verify with
+nothing you haven't read. Guard rails: back up the remote original, recover
+what a killed service left in its `-wal` or `-journal`, verify with
 `PRAGMA integrity_check`, refuse to upload if the remote changed under you, and
 support service-owned databases via a per-project `"sudo": true`.
 
@@ -241,6 +275,9 @@ Layout:
 bin/cli.js            # arg parsing → starts the server + friendly banner
 bin/compiled.js       # the same, as the entry point of the compiled app
 src/app/              # the app window and file dialogs (--app)
+src/remote/
+  connect.js          # starts the workbench on another machine and tunnels to it
+  cli.js              # sqlite-workbench host:/path, in the terminal
 src/server/
   core.js             # framework-agnostic request handlers (the safety core)
   sqlite.js           # bun:sqlite: ro/rw connections, snapshots, WAL check
@@ -250,6 +287,7 @@ src/server/
   guard.js            # refuses requests from other websites
   sidecar.js          # .workbench/<db>.sqlite: audit trail, snippets, history
   registry.js         # project registry loader
+  remote-session.js   # passes the page's requests on to a workbench on a server
   opsplan.js          # generates the runnable ops scripts
 src/shared/
   values.js           # how values travel, display and export
@@ -278,7 +316,9 @@ src/client/
   plan.js             # query plans in plain words
   index.html          # minimal shell that mounts it
 scripts/remote.js     # investigate / edit dispatcher for remote projects
+test/connect.test.js  # opening a remote database, with fake-ssh.js as the network
 test/edit.test.js     # editing the right row, and restoring the right snapshot
+test/remote.test.js   # the remote edit flow, against a stand-in ssh and scp
 test/safety.test.js   # the read-only boundary, rollback, and snapshot tests
 docs/OPERATIONS.md    # the remote-support runbook
 ```

@@ -4,19 +4,21 @@
 // logic lives in core.js as plain functions, and this file just maps HTTP to
 // those. No web framework, so a future Node port stays cheap.
 
+import { hostname } from "node:os";
 import { readdirSync, existsSync, statSync, accessSync, constants } from "node:fs";
 import { resolve, join, basename, dirname, sep } from "node:path";
 import {
   handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
-import { loadProjects, getProject } from "./registry.js";
+import { colourOf, loadProjects, getProject } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
 import { clientFiles } from "./client-assets.js";
-import { refuse } from "./guard.js";
+import { refuse, withoutToken } from "./guard.js";
 import { runJob } from "./exec.js";
+import { openSession } from "./remote-session.js";
 import { historyEntry } from "../shared/history.js";
 
 // Connectable databases in the data dir: .db / .sqlite files, minus the
@@ -141,19 +143,37 @@ async function readJson(req) {
  *   shows a file dialog, so the page can open any database. The page never sends
  *   a path itself: only the person at the computer can pick one.
  * @param {(path: string) => void} [opts.onSwitch] told when another database is opened
+ * @param {(target: { host: string, path: string, bin?: string, signal: AbortSignal }) => Promise<object>} [opts.connectRemote]
+ *   opens a database over SSH, so the page can open the registry's projects. The page
+ *   only names a project: it never sends a host or a path.
  * @param {string} [opts.options] how it was started, for the About box
+ * @param {boolean} [opts.overSsh] this was started over SSH, so whoever uses it is
+ *   on another computer
  * @param {string[]} [opts.allowHosts] extra hostnames the browser may use to
  *   reach us (see guard.js); localhost and IP addresses always work.
+ * @param {string} [opts.token] secret every API request must carry (see guard.js).
+ *   The page's own files are served without it: they are the same for everyone.
  * @param {(count: number) => void} [opts.onPages] told how many pages are open,
  *   each time that changes. For the app, which quits when its window closes.
  */
 export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
-  history = false, queryTimeoutMs = 30_000, allowHosts = [], onPages, canSwitch = false, chooseFile, onSwitch, options = "" } = {}) {
+  history = false, queryTimeoutMs = 30_000, allowHosts = [], token, onPages, canSwitch = false, chooseFile, connectRemote, onSwitch, overSsh = false, options = "" } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
   let conn = connection;
   let dataDirResolved = resolve(dataDir);   // follows a database opened elsewhere
   let choosing = null;                       // the file dialog on screen
+  // A database open over SSH, which then stands in for `conn`. That stays open
+  // underneath, to go back to.
+  let remote = null;
+  let connecting = null;                     // cancels the one being opened
+
+  function leaveRemote() {
+    connecting?.abort();
+    const session = remote;
+    remote = null;
+    return session?.close();
+  }
 
   // Read/write carries over to the next database, as --write always has.
   function switchTo(path, write = conn.sqlite.canWrite) {
@@ -163,6 +183,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
     const prev = conn;
     conn = next;
     prev.close();
+    leaveRemote()?.catch((e) => console.error(`could not disconnect cleanly: ${e.message}`));
     onSwitch?.(path);
   }
 
@@ -194,7 +215,40 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
     }
   }
 
-  const currentDb = () => ({ name: basename(conn.dbPath), path: conn.dbPath });
+  const currentDb = () => remote?.database ?? { name: basename(conn.dbPath), path: conn.dbPath };
+
+  // Which computer the database is on, for the page to name and colour itself by.
+  // Started over SSH, this one is a server too, whatever tunnel the page came through.
+  const place = () => {
+    if (remote) return { name: remote.server, remote: true, colour: colourOf(remote.server) };
+    const name = hostname();
+    return { name, remote: overSsh, colour: colourOf(overSsh ? name : "local") };
+  };
+
+  async function openProject(name) {
+    const project = getProject(name);
+    if (!project) return json({ error: "unknown project" }, 404);
+    if (typeof project.host !== "string" || typeof project.remoteDb !== "string" || !project.host || !project.remoteDb) {
+      return json({ error: `"${name}" needs a host and a remoteDb in projects.json.` }, 400);
+    }
+    if (connecting) return json({ error: "Already connecting to a server." }, 409);
+    const cancel = connecting = new AbortController();
+    try {
+      const link = await connectRemote({ host: project.host, path: project.remoteDb, bin: project.remoteBin, signal: cancel.signal });
+      const next = await openSession(project, link);
+      if (cancel.signal.aborted) {             // too late for connectRemote to notice
+        await next.close();
+        return json({ cancelled: true });
+      }
+      const prev = remote;
+      remote = next;
+      prev?.close().catch((e) => console.error(`could not disconnect cleanly: ${e.message}`));
+      return json({ ok: true, database: currentDb() });
+    } catch (e) {
+      if (cancel.signal.aborted) return json({ cancelled: true });
+      return json({ error: e.message, code: e.code, detail: e.detail }, 502);
+    } finally { connecting = null; }
+  }
 
   const pages = new Set();
   const websocket = {
@@ -217,23 +271,30 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
 
       // Everything under `base` is the API. canRead gates all of it.
       if (pathname === base || pathname.startsWith(`${base}/`)) {
+        const locked = withoutToken(req, token);
+        if (locked) return json({ error: locked.error, code: locked.code }, locked.status);
+
         const route = pathname.slice(base.length); // e.g. "/tables", "/schema/users"
 
-        if (route === "/health") {
+        if (route === "/health" && !remote) {
           return json({ ok: true, version: VERSION, tables: conn.sqlite.listTables().length, wal: conn.sqlite.isWal });
         }
 
         // Ungated: the UI reads this before anything to show the right badge and
         // enable/disable the write path. It's a capability flag, not data.
         if (route === "/capabilities") {
+          if (remote) {
+            srv.timeout(req, 0);
+            return json({ ...await remote.capabilities(), place: place(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
+          }
           const w = canWrite(req);
-          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), persistTabs, history, app: !!onPages,
+          return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), place: place(), persistTabs, history, app: !!onPages,
             canSwitch, canOpen: !!chooseFile });
         }
 
         if (!canRead(req)) return json({ error: "forbidden" }, 403);
 
-        if (method === "GET" && route === "/about") {
+        if (method === "GET" && route === "/about" && !remote) {
           return json(about(conn.sqlite, { app: !!onPages, options, url: url.origin }));
         }
 
@@ -243,14 +304,36 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         }
 
         // What can we connect to: the current db, local databases in the data
-        // dir, and remote projects from the registry (open-by-explanation only).
+        // dir, and remote projects from the registry.
         if (method === "GET" && route === "/databases") {
           return json({
             current: currentDb(),
             dataDir: dataDirResolved,
             local: listLocalDbs(dataDirResolved),
             projects: loadProjects(),
+            canConnect: !!connectRemote,       // else the page can only explain the projects
+            project: remote?.project ?? null,  // the one that is open
           });
+        }
+
+        if (method === "POST" && route === "/remote/connect" && connectRemote) {
+          srv.timeout(req, 0);
+          return openProject(String((await readJson(req)).name ?? ""));
+        }
+        if (method === "POST" && route === "/remote/cancel") {
+          connecting?.abort();
+          return json({ ok: true });
+        }
+        // The page asks now and then, to say so as soon as the connection drops.
+        if (method === "GET" && route === "/remote/status") {
+          return json({ database: currentDb(), lost: remote?.lost ?? null });
+        }
+        // Back to the local database, once any change being saved there has been.
+        if (method === "POST" && route === "/remote/disconnect") {
+          srv.timeout(req, 0);
+          try { await leaveRemote(); }
+          catch (e) { console.error(`could not disconnect cleanly: ${e.message}`); }
+          return json({ ok: true, database: currentDb() });
         }
 
         // The exact runnable script for a project's investigate/edit flow, so a
@@ -306,6 +389,13 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           catch (e) { return json({ error: `Could not open ${basename(target)}: ${e.message}` }, 400); }
           dataDirResolved = dirname(target);
           return json({ ok: true, database: currentDb() });
+        }
+
+        // Everything from here on is about the open database, wherever that is.
+        if (remote) {
+          srv.timeout(req, 0);
+          const body = method === "GET" || method === "DELETE" ? undefined : await readJson(req);
+          return send(await remote.forward(method, route + url.search, body, req.signal));
         }
 
         // Switch between read-only and read/write. Read-only is still a connection
@@ -480,8 +570,9 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         } catch (e) {
           console.error(`client bundle failed: ${e?.message ?? e}`);
           // Fall back to the plain server-rendered page so the tool is still
-          // usable (list of tables) even if the bundle can't be built.
-          if (pathname === "/" || pathname === "/index.html") {
+          // usable (list of tables) even if the bundle can't be built. Not when a
+          // secret is needed: this page has data in it, and can't ask for one.
+          if (!token && (pathname === "/" || pathname === "/index.html")) {
             return new Response(landingPage({ sqlite: conn.sqlite }), {
               headers: { "content-type": "text/html; charset=utf-8" },
             });
@@ -493,6 +584,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
     },
   });
   server.closeDialog = () => choosing?.abort();
+  server.closeRemote = async () => { await leaveRemote(); };
   // Ask the app's window to close, when the app is stopped some other way.
   server.closePages = () => { for (const ws of pages) ws.send("close"); };
   return server;

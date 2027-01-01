@@ -3,21 +3,29 @@
 //
 // Points the workbench at a SQLite file and serves a browser SQL workbench next
 // to it. Read-only by default; --write opts in to editing (with guard rails).
+// Given <host>:<path>, it runs the workbench on that machine instead, over SSH.
 
 import { parseArgs } from "node:util";
-import { statSync, accessSync, constants } from "node:fs";
+import { existsSync, statSync, accessSync, constants } from "node:fs";
 import { resolve, basename, dirname } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
+import { connectRemote, parseTarget } from "../src/remote/connect.js";
+import { newToken } from "../src/server/guard.js";
 import { BUILD, VERSION } from "../src/server/version.js";
 import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
 import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
+import { runRemote } from "../src/remote/cli.js";
 import { canShowDialogs, chooseDatabase, showError } from "../src/app/dialogs.js";
 
 const USAGE = `sqlite-workbench <db.sqlite> [options]
+sqlite-workbench <host>:<path> [options]
 
   <db.sqlite>          path to the SQLite database file (required)
+  <host>:<path>        a database on a machine you can reach with "ssh <host>". The
+                       workbench must be installed there too: it runs next to the
+                       database, and its page opens here through an SSH tunnel
 
 Options:
   --app                open in a window of its own (Linux; needs Brave, Chrome, Chromium
@@ -41,6 +49,12 @@ Options:
   --allow-host <name>  also accept requests addressed to this hostname, e.g.
                        behind a reverse proxy (repeatable; localhost and IP
                        addresses always work)
+  --remote-bin <path>  with <host>:<path>, where the workbench is on that machine,
+                       if it isn't on the PATH
+  --no-open            with <host>:<path>, only print the address
+  --token              refuse anyone without the secret in the printed address, for a
+                       server that other people can log in to. On by itself when
+                       started over SSH; --no-token turns that off
   -v, --version        show version and exit
   -h, --help           show this help
 
@@ -49,6 +63,8 @@ Examples:
   sqlite-workbench ./app.db --write
   sqlite-workbench --app ./app.db
   sqlite-workbench ./app.db --port 8080 --host 127.0.0.1
+  sqlite-workbench myserver:/srv/myapp/app.db
+  sqlite-workbench user@myserver:~/app.db --write
 `;
 
 // Started from the menu there is no terminal to print an error in, so show a dialog.
@@ -76,6 +92,13 @@ try {
       history: { type: "boolean", default: false },
       "query-timeout": { type: "string" },
       "allow-host": { type: "string", multiple: true, default: [] },
+      "remote-bin": { type: "string" },
+      "no-open": { type: "boolean", default: false },
+      // For our own use: how src/remote/connect.js starts the workbench on the other
+      // machine. It stops when its input ends or falls silent, so it can't be left behind.
+      tunnel: { type: "boolean", default: false },
+      token: { type: "boolean" },
+      "no-token": { type: "boolean", default: false },
       version: { type: "boolean", short: "v", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -99,14 +122,33 @@ if (values.help) {
 if (values.app) {
   if (process.platform !== "linux") await die("error: --app is for Linux only. Run without it and open the address in your browser");
   if (values.host) await die("error: --app can't be combined with --host");
+  // The address is an argument of the browser's, and every account can read those.
+  if (values.token) await die("error: --app can't be combined with --token");
   if (positionals.length === 0) {
     const file = lastDatabase() ?? await chooseDatabase().catch((e) => die(`error: ${e.message}`));
     if (!file) process.exit(0); // cancelled
     positionals.push(file);
   }
 }
+if (values.token && values["no-token"]) await die("error: --token can't be combined with --no-token");
 if (positionals.length === 0) await die(`error: no database file given\n\n${USAGE}`);
 if (positionals.length > 1) await die(`error: expected one database file, got ${positionals.length}\n\n${USAGE}`);
+
+// A database on another machine. A file here whose name has a colon still opens.
+const target = existsSync(positionals[0]) ? null : parseTarget(positionals[0]);
+if (target) {
+  for (const name of ["app", "host", "base", "allow-host", "no-token", "tunnel"]) {
+    if (values[name]?.length || values[name] === true) await die(`error: --${name} can't be used with a database on another machine`);
+  }
+  if (!target.path) await die(`error: no path given after ${target.host}:`);
+  const localPort = values.port === undefined ? undefined : Number(values.port);
+  if (localPort !== undefined && !(Number.isInteger(localPort) && localPort >= 1 && localPort <= 65535)) await die(`error: invalid --port: ${values.port}`);
+  const options = ["set-wal", "snippets-in-db", "persist-tabs", "history"].filter((name) => values[name]).map((name) => `--${name}`);
+  if (values["query-timeout"] !== undefined) options.push(`--query-timeout=${values["query-timeout"]}`);
+  process.exit(await runRemote({ ...target, localPort, options, write: values.write, dataDir: values["data-dir"],
+    bin: values["remote-bin"], open: !values["no-open"] }));
+}
+if (values["remote-bin"] !== undefined || values["no-open"]) await die("error: --remote-bin and --no-open are for a database on another machine, <host>:<path>");
 
 const dbPath = resolve(positionals[0]);
 
@@ -162,15 +204,21 @@ try {
 }
 const sqlite = connection.sqlite; // for the banner below
 
+// Started over SSH means this is probably a server with other accounts on it, and any
+// of them can reach 127.0.0.1. Made here and only printed: arguments aren't private.
+const overSsh = Boolean(process.env.SSH_CONNECTION);
+const token = values.token || (overSsh && !values.app && !values["no-token"]) ? newToken() : undefined;
+
 let pages = 0; // open in the app window
 // On your own computer the page can switch to read/write and open any database.
 // Not once other people may be using it, through the network or a proxy.
 const personal = ["127.0.0.1", "localhost", "::1"].includes(host) && !values["allow-host"].length;
 const server = startServer({ connection, makeConnection, dataDir, host, port, base,
-  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"],
+  persistTabs: values["persist-tabs"], history: values.history, queryTimeoutMs: queryTimeout * 1000, allowHosts: values["allow-host"], token, overSsh,
   onPages: values.app ? (n) => { pages = n; } : undefined,
   options: process.argv.slice(2).filter((a) => a.startsWith("-")).join(" ") || "none",
   onSwitch: values.app ? rememberDatabase : undefined,
+  connectRemote: personal && !values.tunnel ? connectRemote : undefined,   // the menu's remote projects
   canSwitch: personal, chooseFile: personal && canShowDialogs() ? chooseDatabase : undefined });
 if (values.app) rememberDatabase(dbPath);
 
@@ -192,7 +240,10 @@ console.log(`  ✓ Connected to ${dbName}${tablesNote}`);
 console.log(`    ${dbPath}`);
 console.log("");
 console.log(`  Mode   ${mode}`);
-console.log(`  Open   ${url}   ← open this in your browser`);
+console.log(`  Open   ${url}${token ? `/#token=${token}` : ""}   ← open this in your browser`);
+if (token) {
+  console.log(`  Note   only this full address works; anyone who has it can use the workbench`);
+}
 if (host === "0.0.0.0") {
   console.log(`  Note   ⚠ exposed on ALL interfaces (0.0.0.0) — reachable from other machines`);
 }
@@ -206,8 +257,12 @@ console.log("");
 console.log(`  Press Ctrl+C to stop.`);
 console.log("");
 
+let stopping = false;
 async function shutdown() {
+  if (stopping) process.exit(1); // asked twice: don't wait for a server
+  stopping = true;
   server.closeDialog();
+  try { await server.closeRemote(); } catch (e) { console.error(`could not disconnect cleanly: ${e.message}`); }
   if (pages) { server.closePages(); await Bun.sleep(200); } // let the message out
   try { server.stop(); } catch { /* ignore */ }
   try { connection.close(); } catch { /* ignore */ }
@@ -215,6 +270,14 @@ async function shutdown() {
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+if (values.tunnel) {
+  const SILENCE = 10 * 60_000; // the other end sends something every 30 seconds
+  let silent = setTimeout(shutdown, SILENCE);
+  (async () => {
+    for await (const _ of Bun.stdin.stream()) { clearTimeout(silent); silent = setTimeout(shutdown, SILENCE); }
+  })().catch(() => {}).finally(shutdown);
+}
 
 if (values.app) {
   let browser;

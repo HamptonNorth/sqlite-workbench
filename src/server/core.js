@@ -72,6 +72,17 @@ export function rejectMultiple(sql) {
     : null;
 }
 
+// The workbench is for one database. Another one attached to it would be out of
+// reach of the snapshot and the audit trail, and may be none of the user's business.
+// This looks at the text, to explain before trying; `attached` asks SQLite itself
+// before anything is committed.
+const NO_ATTACH = "ATTACH and DETACH can't be used here: the workbench only works on the database that is open.";
+function rejectAttach(sql) {
+  const first = splitStatements(sql)[0]?.tokens[0];
+  return first?.type === "word" && /^(attach|detach)$/i.test(first.text) ? NO_ATTACH : null;
+}
+const attached = (db) => db.query("PRAGMA database_list").all().some((d) => d.name !== "main" && d.name !== "temp");
+
 // ---- GET /tables ----
 export function handleTables(sqlite) {
   return { status: 200, body: { tables: sqlite.listTables() } };
@@ -188,7 +199,7 @@ export function handleSchema(sqlite, name) {
 
 // ---- POST /check ----  parse only; never executes.
 export function handleCheck(sqlite, sql) {
-  const multi = rejectMultiple(sql);
+  const multi = rejectMultiple(sql) ?? rejectAttach(sql);
   if (multi) return { status: 200, body: { ok: false, error: multi } };
   try {
     return { status: 200, body: { ok: true, readOnly: isRead(sqlite, sql) } };
@@ -291,13 +302,13 @@ export function handleExport(sqlite, { sql, params, format } = {}) {
 //   params  - values for :id and the like, by name: { ":id": 42 }
 //   commit  - false (default) is a DRY RUN: the write is rolled back and we
 //             report what it WOULD have changed. true actually persists it.
-//   who     - identity for the audit trail. Always null for now: there are no logins.
+//   who     - name for the audit trail; null in the standalone workbench, which has no logins.
 //   onExecute - audit sink, called for every write, dry runs included. Not for reads.
 export function handleRun(sqlite, { sql, params, commit = false, canWrite = false, origins = canWrite, who = null, onExecute } = {}) {
   const text = String(sql ?? "").trim();
   if (!text) return { status: 400, body: { error: "no SQL supplied" } };
 
-  const multi = rejectMultiple(text);
+  const multi = rejectMultiple(text) ?? rejectAttach(text);
   if (multi) return { status: 400, body: { error: multi } };
 
   const started = Date.now();
@@ -385,6 +396,7 @@ function inTransaction(sqlite, commit, work) {
     try {
       const before = count().total;
       const result = work(db);
+      if (attached(db)) throw new Error(NO_ATTACH);
       const after = count();
       const total = after.total - before;
       // DDL leaves changes() at its old value.
@@ -560,15 +572,15 @@ export async function handleRestore(sqlite, { file, log, canWrite = false, who =
 //
 // `store` is the sidecar snippet store (src/server/sidecar.js).
 
-// There are no logins yet, so identity is null, snippets are owned by null, and
-// anyone may change them. Given a policy that names people (see startServer),
-// `owner` is the who, and only that who or an admin may change a snippet.
+// The standalone workbench has no logins: `who` is null, snippets are owned by
+// null, and anyone may change them. Inside another app (embed.js) only the owner
+// or an admin may.
 function canEditSnippet(row, who, isAdmin) {
   return !!isAdmin || row.owner == null || row.owner === who;
 }
 
-export function handleListSnippets(store) {
-  return { status: 200, body: { snippets: store.listSnippets() } };
+export function handleListSnippets(store, { who = null, isAdmin = false } = {}) {
+  return { status: 200, body: { snippets: store.listSnippets().map((s) => ({ ...s, canEdit: canEditSnippet(s, who, isAdmin) })) } };
 }
 
 export function handleCreateSnippet(store, { name, sql, who = null } = {}) {

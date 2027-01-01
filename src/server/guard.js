@@ -47,11 +47,26 @@ export function refuse(req, { allowHosts = [] } = {}) {
     }
   }
 
-  if (req.method === "POST" || req.method === "PUT") {
-    const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    if (type !== "application/json") return { status: 415, error: "Send application/json." };
+  return notJson(req);
+}
+
+function notJson(req) {
+  if (req.method !== "POST" && req.method !== "PUT") return null;
+  const type = (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  return type === "application/json" ? null : { status: 415, error: "Send application/json." };
+}
+
+/** The same for a workbench inside another app, which is often behind a proxy that
+ *  changes Host. So ask the browser itself, which says where a request came from,
+ *  though only over https or on localhost. Without that a cross-site form still
+ *  can't send JSON.
+ *  @returns null if the request is acceptable, else { status, error } */
+export function refuseCrossSite(req) {
+  const from = req.headers.get("sec-fetch-site");
+  if (from && from !== "same-origin" && from !== "none") {
+    return { status: 403, error: "Refused: request came from another website." };
   }
-  return null;
+  return notJson(req);
 }
 
 /** The header that carries the secret. Not a cookie: the browser shares those between

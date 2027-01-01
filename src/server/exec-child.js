@@ -1,5 +1,5 @@
 // The process that runs one statement. Reads a job as JSON on stdin, prints
-// { status, body } as JSON on stdout, exits. Started by exec.js.
+// { status, body, writes } as JSON on stdout, exits. Started by exec.js.
 //
 //   { op: "run",    dbPath, write, sql, params, commit, who, origins }
 //   { op: "edit",   dbPath, write, table, key, edits, deletes, inserts, commit, who }
@@ -23,12 +23,13 @@ if (write) process.on("SIGINT", () => {});
 
 const sqlite = openSqlite({ dbPath: job.dbPath, write });
 const sidecar = openSidecar(job.dbPath);
+const writes = [];   // what was audited, for the app the workbench is part of
 const by = {
   canWrite: write,
   who: job.who ?? null,
   // Audited here, straight after the commit, so the record doesn't depend on the
   // server still being there to receive the answer.
-  onExecute: sidecar.appendAudit,
+  onExecute: (w) => { writes.push(w); sidecar.appendAudit(w); },
 };
 const commit = job.commit === true;
 let result;
@@ -44,4 +45,4 @@ try {
   sqlite.close();
   sidecar.close();
 }
-await Bun.write(Bun.stdout, JSON.stringify(result));
+await Bun.write(Bun.stdout, JSON.stringify({ ...result, writes }));

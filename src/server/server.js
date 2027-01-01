@@ -7,19 +7,14 @@
 import { hostname } from "node:os";
 import { readdirSync, existsSync, statSync, accessSync, constants } from "node:fs";
 import { resolve, join, basename, dirname, sep } from "node:path";
-import {
-  handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
-  handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
-} from "./core.js";
 import { colourOf, loadProjects, getProject, isLocked, lockNote, projectAt, projectDb, registryProblem, whyLocked } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
 import { clientFiles } from "./client-assets.js";
 import { refuse, withoutToken } from "./guard.js";
-import { runJob } from "./exec.js";
+import { databaseRoutes, json, readJson, send, wrongDb } from "./routes.js";
 import { openSession } from "./remote-session.js";
-import { historyEntry } from "../shared/history.js";
 
 // Connectable databases in the data dir: .db / .sqlite files, minus the
 // workbench's own sidecars. Presentational - path guards on /connect are the
@@ -107,20 +102,6 @@ function landingPage({ sqlite }) {
 </html>`;
 }
 
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
-}
-
-// core.js handlers return { status, body }; adapt to a Response.
-const send = (r) => json(r.body, r.status);
-
-async function readJson(req) {
-  try { return await req.json(); } catch { return {}; }
-}
-
 /**
  * Start the HTTP server.
  * @param {object} opts
@@ -131,11 +112,6 @@ async function readJson(req) {
  * @param {string} opts.host
  * @param {number} opts.port
  * @param {string} opts.base     API base path (e.g. "/api")
- * @param {object} [opts.policy] { canRead(req), canWrite(req), whoOf(req),
- *   isAdmin(req) } - NOT USED YET: a place for logins, which the workbench doesn't
- *   have, so nothing passes it. Without it anyone who can reach the server may
- *   read, write follows --write, and nobody has a name: the audit trail's "who" and
- *   a snippet's owner are always null.
  * @param {number} [opts.queryTimeoutMs] stop a read after this long; 0 = never
  * @param {boolean} [opts.history] record every query run, in the sidecar
  * @param {boolean} [opts.canSwitch] the page may switch between read-only and
@@ -157,7 +133,7 @@ async function readJson(req) {
  * @param {(count: number) => void} [opts.onPages] told how many pages are open,
  *   each time that changes. For the app, which quits when its window closes.
  */
-export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", policy, persistTabs = false,
+export function startServer({ connection, makeConnection, dataDir, host, port, base = "/api", persistTabs = false,
   history = false, queryTimeoutMs = 30_000, allowHosts = [], token, onPages, canSwitch = false, chooseFile, connectRemote, onSwitch, overSsh = false, options = "" } = {}) {
   // The active connection - mutable so the UI can switch databases. Handlers
   // read `conn.sqlite` / `conn.sidecar` fresh on each request.
@@ -188,33 +164,8 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
     onSwitch?.(path);
   }
 
-  const canRead = policy?.canRead ?? (() => true);
-  const canWrite = policy?.canWrite ?? (() => conn.sqlite.canWrite);
-  const whoOf = policy?.whoOf ?? (() => null);
-  const isAdmin = policy?.isAdmin ?? (() => false);
-
   const hosts = [host, ...allowHosts];
-
-  // The database can be switched from another window (it's one connection for the
-  // whole server). A page still showing the old one must not run - least of all
-  // commit - against the new one, so it says which database it means.
-  const wrongDb = (c, db) =>
-    db !== undefined && db !== c.dbPath
-      ? json({ error: `Not run: the workbench is now connected to ${basename(c.dbPath)}, switched from another window. Reload the page.`, code: "db_changed" }, 409)
-      : null;
-
-  // Statements in progress, by the id the page gave them, so it can cancel one.
-  const running = new Map();
-  async function runCancellable(req, id, job, canKill) {
-    const cancel = new AbortController();
-    const entry = { canKill, cancel, who: whoOf(req) };
-    if (id) running.set(id, entry);
-    try {
-      return await runJob(job, { canKill, timeoutMs: queryTimeoutMs, signal: AbortSignal.any([req.signal, cancel.signal]) });
-    } finally {
-      if (running.get(id) === entry) running.delete(id);
-    }
-  }
+  const handle = databaseRoutes({ queryTimeoutMs, history, persistTabs });
 
   const currentDb = () => remote?.database ?? { name: basename(conn.dbPath), path: conn.dbPath };
 
@@ -278,7 +229,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
       const { pathname } = url;
       const method = req.method;
 
-      // Everything under `base` is the API. canRead gates all of it.
+      // Everything under `base` is the API.
       if (pathname === base || pathname.startsWith(`${base}/`)) {
         const locked = withoutToken(req, token);
         if (locked) return json({ error: locked.error, code: locked.code }, locked.status);
@@ -297,12 +248,10 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
             const caps = await remote.capabilities(), locked = isLocked(getProject(remote.project));
             return json({ ...caps, canSwitch: caps.canSwitch && (caps.canWrite || !locked), locked: locked ? lockNote(remote.project) : null, place: place(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
           }
-          const w = canWrite(req), locked = whyLocked(conn.dbPath);
+          const w = conn.sqlite.canWrite, locked = whyLocked(conn.dbPath);
           return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), place: place(), persistTabs, history, app: !!onPages,
             canSwitch: canSwitch && (w || !locked), locked, canOpen: !!chooseFile });
         }
-
-        if (!canRead(req)) return json({ error: "forbidden" }, 403);
 
         if (method === "GET" && route === "/about" && !remote) {
           return json(about(conn.sqlite, { app: !!onPages, options, url: url.origin }));
@@ -416,7 +365,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         // that can't write; switching replaces it.
         if (method === "POST" && route === "/mode" && canSwitch) {
           const body = await readJson(req);
-          const wrong = wrongDb(conn, body.db);
+          const wrong = wrongDb(conn.dbPath, body.db);
           if (wrong) return wrong;
           const write = body.write === true;
           const locked = write && whyLocked(conn.dbPath);
@@ -427,154 +376,15 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           }
           try { switchTo(conn.dbPath, write); }
           catch (e) { return json({ error: `could not reopen the database: ${e.message}` }, 500); }
-          return json({ ok: true, canWrite: canWrite(req) });
+          return json({ ok: true, canWrite: conn.sqlite.canWrite });
         }
 
-        if (method === "GET" && route === "/tables") {
-          return send(handleTables(conn.sqlite));
-        }
-
-        if (method === "GET" && route === "/catalog") {
-          return send(handleCatalog(conn.sqlite));
-        }
-
-        if (method === "GET" && route.startsWith("/schema/")) {
-          const name = decodeURIComponent(route.slice("/schema/".length));
-          return send(handleSchema(conn.sqlite, name));
-        }
-
-        if (method === "POST" && route === "/check") {
-          const { sql } = await readJson(req);
-          return send(handleCheck(conn.sqlite, sql));
-        }
-
-        if (method === "POST" && route === "/run") {
-          const body = await readJson(req);
-          const c = conn;
-          const wrong = wrongDb(c, body.db);
-          if (wrong) return wrong;
-          // Reads can be stopped; a write is always left to finish.
-          let canKill = true;
-          try { canKill = isRead(c.sqlite, body.sql); } catch { /* the job reports the error */ }
-          srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
-          const started = Date.now();
-          const result = await runCancellable(req, body.id, {
-            op: "run", dbPath: c.dbPath, sql: body.sql, params: body.params, commit: body.commit === true, origins: canSwitch,
-            write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
-          }, canKill);
-          if (history && String(body.sql ?? "").trim()) {
-            try {
-              c.sidecar.addHistory({ who: whoOf(req), ...historyEntry(body.sql, result.body, started) });
-              if (c !== conn) c.sidecar.close();   // switched away meanwhile; that reopened it
-            } catch (e) { console.error(`could not record history: ${e.message}`); }
-          }
-          return send(result);
-        }
-
-        // Stop a read. A write always runs to its end, so that what happened to
-        // the data is never in doubt.
-        if (method === "POST" && route === "/cancel") {
-          const { id } = await readJson(req);
-          const job = running.get(id);
-          if (!job || job.who !== whoOf(req)) return json({ cancelled: false, reason: "It had already finished." });
-          if (!job.canKill) {
-            return json({ cancelled: false, reason: "This statement changes data, so it's left to finish rather than being stopped part-way." });
-          }
-          job.cancel.abort();
-          return json({ cancelled: true });
-        }
-
-        // Cells edited, and rows added or deleted, in the grid. Like /run: a preview unless `commit` is set.
-        if (method === "POST" && route === "/edit") {
-          const body = await readJson(req);
-          const wrong = wrongDb(conn, body.db);
-          if (wrong) return wrong;
-          srv.timeout(req, 0);
-          return send(await runJob({
-            op: "edit", dbPath: conn.dbPath, table: body.table, key: body.key,
-            edits: body.edits, deletes: body.deletes, inserts: body.inserts,
-            commit: body.commit === true, write: conn.sqlite.canWrite && canWrite(req), who: whoOf(req),
-          }));
-        }
-
-        if (method === "POST" && route === "/explain") {
-          const { sql } = await readJson(req);
-          return send(handleExplain(conn.sqlite, sql));
-        }
-
-        // ---- snapshots ----
-        if (method === "GET" && route === "/snapshots") {
-          return send(handleListSnapshots(conn.sqlite, conn.sidecar.snapshotLog()));
-        }
-        if (method === "POST" && (route === "/snapshots/compare" || route === "/snapshots/restore")) {
-          const body = await readJson(req);
-          const wrong = wrongDb(conn, body.db);
-          if (wrong) return wrong;
-          srv.timeout(req, 0);
-          const job = { dbPath: conn.dbPath, file: String(body.file ?? "") };
-          return send(route === "/snapshots/compare"
-            ? await runCancellable(req, body.id, { op: "compare", ...job }, true)
-            : await runJob({ op: "restore", ...job, write: conn.sqlite.canWrite && canWrite(req), who: whoOf(req) }));
-        }
-
-        // ---- query history (opt-in: --history) ----
-        // Without the flag the browser keeps its own, for as long as its tab is open.
-        if (route === "/history") {
-          if (!history) return json({ error: "history isn't being saved (use --history)" }, 404);
-          if (method === "GET") return json({ entries: conn.sidecar.listHistory(whoOf(req)) });
-          if (method === "DELETE") { conn.sidecar.clearHistory(whoOf(req)); return json({ ok: true }); }
-        }
-
-        if (method === "POST" && route === "/export") {
-          const body = await readJson(req);
-          const wrong = wrongDb(conn, body.db);
-          if (wrong) return wrong;
-          srv.timeout(req, 0);
-          return send(await runCancellable(req, body.id,
-            { op: "export", dbPath: conn.dbPath, sql: body.sql, params: body.params, format: body.format }, true));
-        }
-
-        // ---- snippets (sidecar store) ----
-        {
-          const store = conn.sidecar;
-          if (method === "GET" && route === "/snippets") {
-            return send(handleListSnippets(store));
-          }
-          if (method === "POST" && route === "/snippets") {
-            const body = await readJson(req);
-            return send(handleCreateSnippet(store, { name: body.name, sql: body.sql, who: whoOf(req) }));
-          }
-          if ((method === "PUT" || method === "DELETE") && route.startsWith("/snippets/")) {
-            const id = Number(route.slice("/snippets/".length));
-            if (!Number.isInteger(id)) return json({ error: "bad snippet id" }, 400);
-            const auth = { who: whoOf(req), isAdmin: isAdmin(req) };
-            if (method === "DELETE") return send(handleDeleteSnippet(store, id, auth));
-            const body = await readJson(req);
-            return send(handleUpdateSnippet(store, id, { name: body.name, sql: body.sql }, auth));
-          }
-
-          // ---- open-tab state (opt-in: --persist-tabs) ----
-          // Working SQL written to disk is a privacy decision, so the route is
-          // 404 unless the operator asked for it. Tab state follows the DATABASE
-          // (it lives in that database's sidecar), not the browser origin - the
-          // workbench picks whatever port is free, so origin-keyed storage loses
-          // the tabs the moment it opens on 10000 instead of 9999.
-          if (route === "/tab-state") {
-            if (!persistTabs) return json({ error: "tab persistence is disabled (use --persist-tabs)" }, 404);
-            if (method === "GET") {
-              const raw = store.getUiState("tabs");
-              return json({ state: raw ? JSON.parse(raw) : null });
-            }
-            if (method === "PUT") {
-              const body = await readJson(req);
-              if (body?.state == null) store.clearUiState("tabs");
-              else store.setUiState("tabs", JSON.stringify(body.state));
-              return json({ ok: true });
-            }
-          }
-        }
-
-        return json({ error: "not found" }, 404);
+        // There are no logins here, so nobody has a name and nobody is an admin.
+        const c = conn;
+        return await handle(req, route, {
+          conn: c, dbId: c.dbPath, canWrite: c.sqlite.canWrite, origins: canSwitch, who: null, isAdmin: false, snapshots: true,
+          noLimit: () => srv.timeout(req, 0), inUse: () => c === conn,
+        }) ?? json({ error: "not found" }, 404);
       }
 
       // Static client assets: index.html at "/" plus the bundled JS (+ chunks).

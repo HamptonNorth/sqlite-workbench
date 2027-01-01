@@ -61,7 +61,7 @@ function probeJournalMode(path) {
  * @param {boolean} [opts.write]    whether a read/write handle may be opened
  * @param {boolean} [opts.setWal]   explicit opt-in to flip journal mode to WAL
  * @param {number} [opts.busyTimeout]
- * @param {Set<string>} [opts.hidden] extra table names to hide from listings
+ * @param {Iterable<string>} [opts.hidden] extra table names to hide from listings
  * @returns handles + metadata; nothing is opened lazily until first use.
  */
 export function openSqlite({
@@ -69,11 +69,11 @@ export function openSqlite({
   write = false,
   setWal = false,
   busyTimeout = DEFAULT_BUSY_TIMEOUT_MS,
-  hidden = DEFAULT_HIDDEN,
+  hidden = [],
   snapshotDir = null,
   snapshotKeep = DEFAULT_SNAPSHOT_KEEP,
 } = {}) {
-  const path = resolve(dbPath);
+  const path = resolve(dbPath), unlisted = new Set([...DEFAULT_HIDDEN, ...hidden]);
   const snapDir = snapshotDir ? resolve(snapshotDir) : join(dirname(path), "sql-snapshots");
 
   let journalMode = probeJournalMode(path);
@@ -294,7 +294,7 @@ export function openSqlite({
         ORDER BY type, name
       `)
       .all()
-      .filter((o) => !hidden.has(o.name));
+      .filter((o) => !unlisted.has(o.name));
     return objs.map((o) => {
       let rows = null;
       // Names come from sqlite_master, but quote defensively anyway.

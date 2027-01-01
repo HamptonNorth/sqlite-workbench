@@ -111,9 +111,9 @@ function validTabState(s) {
   return s && Array.isArray(s.tabs) && s.tabs.length > 0 ? s : null;
 }
 
-function loadTabState() {
+function loadTabState(key) {
   try {
-    return validTabState(JSON.parse(sessionStorage.getItem(STORE_KEY) || "null"));
+    return validTabState(JSON.parse(sessionStorage.getItem(key) || "null"));
   } catch { return null; }
 }
 
@@ -201,24 +201,15 @@ class SqlWorkbench extends LitElement {
     this._tables = [];
     this._snippets = [];
 
-    const saved = loadTabState();
-    this._hadSessionTabs = !!saved;
     this._persistTabs = false;   // set from /capabilities
     this._saveTimer = null;
-    if (saved) {
-      this._tabs = saved.tabs;
-      tabSeq = Math.max(0, ...saved.tabs.map((t) => Number(t.id) || 0));
-      this._active = saved.tabs.some((t) => t.id === saved.active) ? saved.active : saved.tabs[0].id;
-      this._topH = Number(saved.topH) || 260;
-    } else {
-      this._tabs = [sqlTab()];
-      this._active = this._tabs[0].id;
-      this._topH = 260;
-    }
+    this._tabs = [sqlTab()];
+    this._active = this._tabs[0].id;
+    this._topH = 260;
+    this._wrapCells = false;
 
     this._result = null;
     this._cellView = null;
-    this._wrapCells = !!saved?.wrapCells;
     this._docTables = null;
     this._docBusy = false;
     this._availH = 0;
@@ -245,16 +236,40 @@ class SqlWorkbench extends LitElement {
     this._serverHistory = false;  // set from /capabilities: --history
     this._gridViews = new Map(); // tab id -> how its grid is sorted, filtered and sized
     this._dbPath = undefined;   // the database this page is showing
+    // Part of another app's page (the `embedded` attribute; see src/server/embed.js).
+    // Then the address, the title and who is signed in are that app's business.
+    this._embedded = false;
+    this._storeKey = null;      // where open tabs are kept, once that's known
   }
 
   async connectedCallback() {
     super.connectedCallback();
     this.base = this.getAttribute("base") || "/api";
-    takeToken();
-    // The address of a restarted workbench, pasted over this page, doesn't load it again.
-    this._onHash = () => { if (takeToken()) window.location.reload(); };
-    window.addEventListener("hashchange", this._onHash);
+    this._embedded = this.hasAttribute("embedded");
+    if (!this._embedded) {
+      takeToken();
+      // The address of a restarted workbench, pasted over this page, doesn't load it again.
+      this._onHash = () => { if (takeToken()) window.location.reload(); };
+      window.addEventListener("hashchange", this._onHash);
+      this._useStore(STORE_KEY);
+    }
     await this._loadAll();
+  }
+
+  // Open tabs from earlier in this browser tab, and where to keep them from now on.
+  _useStore(key) {
+    if (this._storeKey === key) return;
+    this._storeKey = key;
+    const saved = loadTabState(key);
+    this._hadSessionTabs = !!saved;
+    if (saved) this._showTabs(saved);
+  }
+  _showTabs(saved) {
+    this._tabs = saved.tabs;
+    tabSeq = Math.max(tabSeq, ...saved.tabs.map((t) => Number(t.id) || 0));
+    this._active = saved.tabs.some((t) => t.id === saved.active) ? saved.active : saved.tabs[0].id;
+    this._topH = Number(saved.topH) || this._topH;
+    this._wrapCells = !!saved.wrapCells;
   }
 
   firstUpdated() {
@@ -319,9 +334,10 @@ class SqlWorkbench extends LitElement {
   }
 
   _persist() {
+    if (!this._storeKey) return;
     const state = this._tabState();
     try {
-      sessionStorage.setItem(STORE_KEY, JSON.stringify(state));
+      sessionStorage.setItem(this._storeKey, JSON.stringify(state));
     } catch { /* quota / private mode - losing scratch state isn't fatal */ }
 
     // Mirror to the sidecar when the server allows it. Debounced: _persist runs
@@ -348,12 +364,7 @@ class SqlWorkbench extends LitElement {
     if (!this._persistTabs || this._hadSessionTabs) return;
     let saved = null;
     try { saved = validTabState((await this._get("/tab-state")).state); } catch { return; }
-    if (!saved) return;
-    this._tabs = saved.tabs;
-    tabSeq = Math.max(tabSeq, ...saved.tabs.map((t) => Number(t.id) || 0));
-    this._active = saved.tabs.some((t) => t.id === saved.active) ? saved.active : saved.tabs[0].id;
-    this._topH = Number(saved.topH) || this._topH;
-    this._wrapCells = !!saved.wrapCells;
+    if (saved) this._showTabs(saved);
   }
 
   _measure() {
@@ -381,8 +392,12 @@ class SqlWorkbench extends LitElement {
   }
 
   // ---- API ------------------------------------------------------------------
+  // Inside another app editing is on for this page only, so the page says so each time.
+  _headers() {
+    return this._embedded ? (this._canWrite ? { "x-workbench-editing": "1" } : {}) : withToken();
+  }
   async _api(method, path, body) {
-    const init = { method, headers: withToken(), credentials: "same-origin", cache: "no-store" };
+    const init = { method, headers: this._headers(), credentials: "same-origin", cache: "no-store" };
     if (body !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(body); }
     const res = await fetch(this.base + path, init);
     const data = await res.json().catch(() => ({}));
@@ -401,10 +416,14 @@ class SqlWorkbench extends LitElement {
       const caps = await this._get("/capabilities");
       this._canWrite = !!caps.canWrite;
       this._canSwitch = !!caps.canSwitch;
+      this._noSnapshots = caps.snapshots === false;   // not for this person
       this._locked = caps.locked ?? null;
       this._canOpen = !!caps.canOpen;
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
+      // Someone else may sign in later in the same browser tab, so each has their own.
+      this._user = caps.user ?? null;
+      if (this._embedded) this._useStore(`${STORE_KEY}:${this.base}:${this._user}`);
       this._remote = caps.remote ?? null;
       this._place = linkPlace ?? caps.place ?? null;
       this._watchRemote();
@@ -412,7 +431,7 @@ class SqlWorkbench extends LitElement {
       this._serverHistory = !!caps.history;
       // A project's database is already named after its server.
       const on = this._place?.remote && !this._remote ? `${this._place.name}: ` : "";
-      if (caps.database?.name) document.title = `${on}${caps.database.name} - SQLite Workbench`;
+      if (caps.database?.name && !this._embedded) document.title = `${on}${caps.database.name} - SQLite Workbench`;
       if (caps.app) this._holdWindow();
     } catch { this._canWrite = false; }
     await this._restoreTabs();
@@ -453,6 +472,7 @@ class SqlWorkbench extends LitElement {
   }
 
   async _loadDatabases() {
+    if (this._embedded) return;                  // there's only the one
     try { this._databases = await this._get("/databases"); }
     catch { this._databases = null; }
   }
@@ -833,8 +853,8 @@ class SqlWorkbench extends LitElement {
     if (commit) params = this._pending.params;      // what was previewed, never asked again
     else if (!params && this._askValues(sql)) return;
     if (!this._mayDiscard()) return;
-    const db = this._dbPath, started = Date.now();
-    const remember = (outcome) => { if (!this._serverHistory) addHistory(db, historyEntry(sql, outcome, started)); };
+    const db = this._dbPath, mine = this._historyKey, started = Date.now();
+    const remember = (outcome) => { if (!this._serverHistory) addHistory(mine, historyEntry(sql, outcome, started)); };
     this._error = ""; this._notice = ""; this._busy = true; this._result = null;
     try {
       const r = await this._send("/run", { sql, params, commit, db });
@@ -990,7 +1010,7 @@ class SqlWorkbench extends LitElement {
               ${v.removed.map((d) => html`<tr><td>${d.row}</td><td class="was">Deleted</td><td class="was" colspan="2">${d.text}</td></tr>`)}</tbody></table>
             <details><summary>SQL</summary><pre class="ddl">${statements.join("\n")}</pre></details>
           </div>
-          <div class="dfoot"><span class="muted">A snapshot is taken first, so this can be undone.</span><span class="spacer"></span>
+          <div class="dfoot"><span class="muted">A snapshot is taken first, so this can be undone${this._noSnapshots ? " by an administrator" : ""}.</span><span class="spacer"></span>
             <button class="btn" ?disabled=${this._busy} @click=${close}>Keep editing</button>
             <button class="btn commit" ?disabled=${this._busy} @click=${() => this._commitEdits()}>${this._busy ? "Committing…" : "Commit"}</button></div>
         </div>
@@ -1030,7 +1050,7 @@ class SqlWorkbench extends LitElement {
     try {
       const a = await this._get("/about");
       const built = a.built ? new Date(a.built).toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" }) : "not built: running from source";
-      this._about = [["Version", a.version], ["Build date", built], ...(a.commit ? [["Commit", a.commit]] : []),
+      this._about = [["Version", a.version], ...(this._embedded ? [] : [["Build date", built]]), ...(a.commit ? [["Commit", a.commit]] : []),
         ...a.details, ["Browser", navigator.userAgent], ["Window", `${window.innerWidth} × ${window.innerHeight}, scale ${window.devicePixelRatio}`]];
     } catch (e) { this._error = e.message; }
   }
@@ -1042,7 +1062,7 @@ class SqlWorkbench extends LitElement {
       <div class="modal" @click=${close}>
         <div class="dialog wide" role="dialog" aria-label="About" @click=${(e) => e.stopPropagation()}>
           <div class="dhead"><h3>SQLite Workbench</h3><span class="spacer"></span>
-            <button class="link" title="Copies everything below. It includes file paths" @click=${(e) => this._copy(rows.map((r) => r.join(": ")).join("\n"), e)}>Copy details</button>
+            <button class="link" title=${`Copies everything below${this._embedded ? "" : ". It includes file paths"}`} @click=${(e) => this._copy(rows.map((r) => r.join(": ")).join("\n"), e)}>Copy details</button>
             <button class="link" @click=${close}>Close</button></div>
           <dl class="about">${rows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
         </div>
@@ -1114,10 +1134,11 @@ class SqlWorkbench extends LitElement {
   }
 
   // ---- history --------------------------------------------------------------
+  get _historyKey() { return this._user ? `${this._dbPath}:${this._user}` : this._dbPath; }
   async _openHistory() {
     this._error = "";
     try {
-      const entries = this._serverHistory ? (await this._get("/history")).entries : loadHistory(this._dbPath);
+      const entries = this._serverHistory ? (await this._get("/history")).entries : loadHistory(this._historyKey);
       this._history = { entries, search: "" };
       await this.updateComplete;
       this.renderRoot.querySelector(".histsearch")?.focus();
@@ -1126,7 +1147,7 @@ class SqlWorkbench extends LitElement {
   async _clearHistory() {
     if (!confirm("Clear the query history for this database?")) return;
     try {
-      if (this._serverHistory) await this._del("/history"); else clearHistory(this._dbPath);
+      if (this._serverHistory) await this._del("/history"); else clearHistory(this._historyKey);
       this._history = { ...this._history, entries: [] };
     } catch (e) { this._history = null; this._error = e.message; }
   }
@@ -1178,7 +1199,8 @@ class SqlWorkbench extends LitElement {
   async _saveSnippet() {
     const tab = this._tab;
     if (tab.kind !== "sql" || !tab.sql.trim()) return;
-    const existing = tab.snippetId ? this._snippets.find((s) => s.id === tab.snippetId) : null;
+    // Someone else's is left alone: this becomes a snippet of your own.
+    const existing = tab.snippetId ? this._snippets.find((s) => s.id === tab.snippetId && s.canEdit !== false) : null;
     const name = prompt("Snippet name:", existing?.name ?? tab.name);
     if (!name?.trim()) return;
     this._error = "";
@@ -1275,7 +1297,7 @@ class SqlWorkbench extends LitElement {
           ${this._remote && !this._remote.lost ? html`<button class="link small" ?disabled=${this._busy} title=${`Close the connection to ${this._remote.server} and go back to the local database`}
             @click=${() => this._disconnect()}>Disconnect</button>` : ""}
           <span class="spacer"></span>
-          ${this._canWrite ? html`<button class="link" title="Put the database back to how it was before a committed change"
+          ${this._canWrite && !this._noSnapshots ? html`<button class="link" title="Put the database back to how it was before a committed change"
             @click=${() => this._openSnapshots()}>Snapshots</button>` : ""}
           <button class="link" title="Download a Markdown document of selected tables' CREATE statements"
             @click=${() => this._openSchemaDoc()}>Document schema</button>
@@ -1320,7 +1342,7 @@ class SqlWorkbench extends LitElement {
                     <li>
                       <button class="name" title=${`${s.sql}\n\n— ${s.owner ?? "unknown"}`}
                         @click=${() => this._loadSnippet(s)}>${s.name}</button>
-                      <button class="del" title="Delete snippet" @click=${() => this._deleteSnippet(s)}>✕</button>
+                      ${s.canEdit === false ? "" : html`<button class="del" title="Delete snippet" @click=${() => this._deleteSnippet(s)}>✕</button>`}
                     </li>
                   `)}
                 </ul>
@@ -1648,6 +1670,7 @@ class SqlWorkbench extends LitElement {
       font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
       color: var(--ink); font-size: 14px; background: var(--page);
     }
+    :host([embedded]) { height: auto; }
     * { box-sizing: border-box; }
     button { font: inherit; cursor: pointer; }
     .spacer { flex: 1; }

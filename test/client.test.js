@@ -52,7 +52,7 @@ afterEach(() => {
   document.querySelectorAll("sqlite-workbench").forEach((el) => el.remove());
 });
 
-async function mount(replies = {}) {
+async function mount(replies = {}, attributes = {}) {
   const sent = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = String(url).replace("/api", "");
@@ -66,8 +66,9 @@ async function mount(replies = {}) {
     }[path] ?? {};
     return { ok: true, status: 200, json: async () => reply };
   };
-  sessionStorage.clear();
+  if (!attributes.keep) sessionStorage.clear();
   const el = document.createElement("sqlite-workbench");
+  if (attributes.embedded) el.setAttribute("embedded", "");
   document.body.appendChild(el);
   const settle = async () => { await Bun.sleep(5); await el.updateComplete; };
   await settle();
@@ -807,4 +808,49 @@ test("a foreign key opens to tick columns of the table it points to", async () =
   await press(".cols input");
   await press(".picked button:nth-of-type(2)");
   expect(el._tabs.at(-1).sql).toBe("SELECT c.description AS category_description\nFROM goods g\nLEFT JOIN category c ON c.id = g.category_id\nLIMIT 500;");
+});
+
+// ---- inside another app ------------------------------------------------------
+test("inside another app: that app keeps its title and address, and editing is sent with each request", async () => {
+  const asked = [];
+  const caps = { canWrite: false, canSwitch: true, snapshots: false, user: "ann", database: { name: "app.db", path: "app.db" } };
+  const note = (reply) => (body, init) => { asked.push(init.headers["x-workbench-editing"] ?? "off"); return answer(reply); };
+  document.title = "Diary"; window.location.hash = "#token=abc";
+  let m;
+  try {
+    m = await mount({
+      "/capabilities": () => answer(caps), "/databases": () => { throw new Error("not for this page"); },
+      "/mode": (b) => answer({ canWrite: b.write }), "/run": note({ mode: "read", columns: ["a"], rows: [[1]], rowCount: 1 }),
+      "/snippets": () => answer({ snippets: [{ id: 1, name: "Ann's", sql: "SELECT 1", owner: "ann", canEdit: true }, { id: 2, name: "Bob's", sql: "SELECT 2", owner: "bob", canEdit: false }] }),
+    }, { embedded: true });
+    expect(document.title).toBe("Diary");
+    expect(window.location.hash).toBe("#token=abc");
+  } finally { window.location.hash = ""; }
+  const { el, settle, type, ctrlEnter, button, $ } = m;
+  expect($(".connect")).toBeNull();
+  expect(button("Open…")).toBeUndefined();
+  expect(el.shadowRoot.querySelectorAll(".del").length).toBe(1);   // only your own
+  await type("SELECT 1"); await ctrlEnter();
+  button("Allow editing").click(); await settle();
+  expect(button("Snapshots")).toBeUndefined();
+  await ctrlEnter();
+  button("Make read-only").click(); await settle();
+  await ctrlEnter();
+  expect(asked).toEqual(["off", "1", "off"]);
+});
+
+test("inside another app: the next person to sign in doesn't see the last one's queries", async () => {
+  const as = (user) => mount({ "/capabilities": () => answer({ canWrite: false, user, database: { path: "app.db" } }),
+    "/run": () => answer({ mode: "read", columns: ["a"], rows: [[1]], rowCount: 1 }) }, { embedded: true, keep: user !== "ann" || undefined });
+  const ann = await as("ann");
+  await ann.type("SELECT 'private to ann'"); await ann.ctrlEnter();
+  ann.el.remove();
+  const bob = await as("bob");
+  expect(bob.el._tab.sql).not.toContain("ann");
+  bob.button("History").click(); await bob.settle();
+  expect(bob.el._history.entries).toEqual([]);
+  bob.el.remove();
+  const again = await mount({ "/capabilities": () => answer({ canWrite: false, user: "ann", database: { path: "app.db" } }) }, { embedded: true, keep: true });
+  expect(again.el._tab.sql).toBe("SELECT 'private to ann'");
+  expect(again.editor.view.state.doc.toString()).toBe("SELECT 'private to ann'");
 });

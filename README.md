@@ -45,9 +45,10 @@ Layered on top:
 | Read-only until you say so | No write connection is even opened without `--write` or **Allow editing**. The page can only switch on your own computer: not with `--host` or `--allow-host` |
 | Two-step writes | A write runs in a transaction that **rolls back** unless you explicitly commit — a mistyped `UPDATE` reports "N rows would change" (and how many more via triggers and cascades) and changes nothing. Only the exact SQL you previewed can be committed |
 | Pre-commit snapshot | `VACUUM INTO` a timestamped restore point before every committed write; **fails closed** (no snapshot → the write doesn't run). The last 10 per database are kept, in `sql-snapshots/` beside it, and can be restored from the UI |
-| Audit trail | Every write recorded, previews included (time / sql / rows / committed / snapshot). Not reads, and not who ran it: there are no logins |
+| Audit trail | Every write recorded, previews included (time / sql / rows / committed / snapshot). Not reads, and not who ran it, as there are no logins; [inside another app](#inside-another-app) it says who |
 | Row cap + `busy_timeout` | A runaway query can't flood the browser or wedge the host app |
 | One process per statement | A slow query can't freeze the workbench; reads are stopped after `--query-timeout`, or by **Cancel**. Writes are never stopped part-way |
+| One database | `ATTACH` is refused: another database would be out of reach of the snapshot and the audit trail |
 | Same-site requests only | Other websites open in your browser can't call the API: foreign `Origin` and unexpected `Host` headers are refused |
 
 Snippets, the audit trail and (with `--history`) query history live in a **sidecar file** (`.workbench/<db>.sqlite`)
@@ -146,6 +147,48 @@ Give a database on this computer a name in
 program can open it in the Linux app with a link to `sqlite-workbench://<name>`. A link
 can only name a project: it can't give a path, a server, SQL or an option, and it always
 opens read-only. With `"readOnly": true` the database stays that way, however it is opened.
+
+### Inside another app
+
+A Bun app can have the workbench as one of its own pages, behind its own login, for
+its own database. It decides who may do what, one request at a time:
+
+```js
+import { createWorkbench } from "sqlite-workbench/server";
+
+const workbench = createWorkbench({
+  dbPath: "db/app.sqlite",
+  base: "/api/workbench",
+  hidden: ["sessions"],                     // left out of the lists, to tidy them
+  onWrite: (w) => saveToMyAuditLog(w),      // { who, sql, rowsAffected, committed, snapshot }
+});
+
+// Hono, for example. `user` is null for anyone who may not use it.
+app.all("/api/workbench/*", (c) => workbench.fetch(c.req.raw, {
+  user: { name: "ann", canWrite: true, isAdmin: false },
+  server: c.env,                            // Bun's server, so slow queries aren't cut off
+}));
+```
+
+```html
+<!-- and `import "sqlite-workbench/client"` in the app's own bundle -->
+<sqlite-workbench embedded base="/api/workbench"></sqlite-workbench>
+```
+
+- **Whoever gets a `user` can read the whole database**, hidden tables included. So
+  give one only to people who may see everything in it. Likewise, someone with `canWrite`
+  can change any table, including one that says who has which permissions.
+- The page always opens read-only. With `canWrite`, **Allow editing** turns editing on
+  for that page alone, not for anyone else.
+- `isAdmin` is for snapshots, which put everyone's work back, and for changing other
+  people's snippets. Restoring needs `canWrite` as well.
+- There is no opening of files, other databases, other servers or `projects.json`.
+- `onWrite` also hears of previews, with `committed: false`. The workbench keeps its
+  own audit trail as well, beside the database.
+- The database should be in WAL mode. If it isn't, the app can't save while a query is
+  running, and the workbench says so in the log when it starts.
+- The app must be run by `bun`, not compiled, as each statement runs in a `bun`
+  process of its own.
 
 ### On a server other people can log in to
 
@@ -306,6 +349,8 @@ src/server/
   core.js             # framework-agnostic request handlers (the safety core)
   sqlite.js           # bun:sqlite: ro/rw connections, snapshots, WAL check
   server.js           # Bun.serve wrapper; switchable connection; serves the UI
+  embed.js            # the workbench inside another app, for one database
+  routes.js           # the API routes both of those have
   exec.js             # runs each statement in its own process (exec-child.js)
   client-bundle.js    # bundles src/client; client-assets.js picks that or the embedded copy
   guard.js            # refuses requests from other websites
@@ -344,6 +389,7 @@ src/client/
 scripts/sample.js     # makes data/sample.db, to try the workbench on
 scripts/remote.js     # investigate / edit dispatcher for remote projects
 test/projects.test.js # projects on this computer, links to them, and the read-only lock
+test/embed.test.js    # inside another app: who may do what, and one database only
 test/connect.test.js  # opening a remote database, with fake-ssh.js as the network
 test/edit.test.js     # editing the right row, and restoring the right snapshot
 test/remote.test.js   # the remote edit flow, against a stand-in ssh and scp

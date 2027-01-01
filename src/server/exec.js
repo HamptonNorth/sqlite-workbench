@@ -25,10 +25,12 @@ process.on("exit", () => { for (const c of killable) c.kill("SIGKILL"); });
  * @param {object} [o]
  * @param {boolean} [o.canKill]    true for reads: enables timeout and signal
  * @param {number} [o.timeoutMs]   0 = no limit
+ * @param {string} [o.timeoutAdvice] what to do about that limit
  * @param {AbortSignal} [o.signal] aborted by Cancel, or when the browser goes away
- * @returns {Promise<{status:number, body:object}>}
+ * @returns {Promise<{status:number, body:object, writes?:object[]}>}
  */
-export async function runJob(job, { canKill = false, timeoutMs = 0, signal } = {}) {
+export async function runJob(job, { canKill = false, timeoutMs = 0, signal,
+  timeoutAdvice = "Narrow the query, or raise the limit with --query-timeout <seconds>." } = {}) {
   const child = Bun.spawn([process.execPath, CHILD], {
     cwd: CWD,
     stdin: new Blob([JSON.stringify(job)]),
@@ -55,7 +57,7 @@ export async function runJob(job, { canKill = false, timeoutMs = 0, signal } = {
       return {
         status: 400,
         body: {
-          error: `Stopped after ${timeoutMs / 1000}s. Narrow the query, or raise the limit with --query-timeout <seconds>.`,
+          error: `Stopped after ${timeoutMs / 1000}s. ${timeoutAdvice}`,
           code: "timeout",
         },
       };

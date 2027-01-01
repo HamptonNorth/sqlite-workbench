@@ -10,6 +10,7 @@ import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
 import { TOKEN_HEADER } from "../src/server/guard.js";
+import { registryProblem } from "../src/server/registry.js";
 import { VERSION } from "../src/server/version.js";
 
 const SECRET = "only-for-the-server";
@@ -95,6 +96,33 @@ describe("opening a project", () => {
     const shell = start(localDb, { overSsh: true });           // someone else's tunnel to it
     try { expect(await place(shell)).toEqual({ name: hostname(), remote: true, colour: null }); }
     finally { shell.stop(true); }
+  });
+
+  it("says why, when the registry has a mistake in it", async () => {
+    const file = process.env.SWB_PROJECTS;
+    const problem = async (text) => { writeFileSync(file, text); return (await api("/databases")).projectsProblem; };
+    expect((await api("/databases")).projectsProblem).toBeNull();
+    for (const [text, why] of [['{ "projects": {} } // mine', "isn't valid JSON"], ["[]", "isn't a JSON object"], ["null", "isn't a JSON object"], ['{ "projects": [] }', '"projects" in it'],
+      ['{ "colours": "red" }', '"colours" in it']]) {
+      expect(await problem(text)).toContain(why);
+    }
+    expect(await problem("{")).toContain(file);
+    expect((await api("/databases")).projects).toEqual([]);
+    expect(await problem("{}")).toBeNull();                  // no restart
+    rmSync(file);
+    expect((await api("/databases")).projectsProblem).toContain("no such file");
+    delete process.env.SWB_PROJECTS;
+    expect(registryProblem(dir)).toBeNull();                 // having none is fine
+  });
+
+  it("documents registries that work as they are", () => {
+    const root = join(import.meta.dir, "..");
+    const examples = [...readFileSync(join(root, "docs/OPERATIONS.md"), "utf8").matchAll(/```jsonc?\n([^]*?)```/g)].map((m) => m[1]);
+    expect(examples.length).toBe(2);
+    for (const text of [...examples, readFileSync(join(root, "projects.example.json"), "utf8")]) {
+      writeFileSync(process.env.SWB_PROJECTS, text);
+      expect(registryProblem()).toBeNull();
+    }
   });
 
   it("shows the remote database, read-only, and commits an edit to it", async () => {

@@ -254,6 +254,63 @@ test("history is kept in the tab, searchable, and reopens without running", asyn
   expect([el._tabs.length, runs, $(".history")]).toEqual([2, 4, null]);
 });
 
+test("a query with :id asks for its value, and remembers it for next time", async () => {
+  const { el, sent, settle, $, type, ctrlEnter, button } = await mount();
+  const fill = async (i, text) => {
+    const box = el.shadowRoot.querySelectorAll(".ask textarea")[i];
+    box.value = text;
+    box.dispatchEvent(new window.Event("input"));
+    await settle();
+  };
+  const enter = async () => {
+    $(".ask textarea").dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await settle();
+  };
+  const run = () => $(".ask .btn.primary");
+
+  await type("UPDATE t SET note = :note WHERE id = :id");
+  await ctrlEnter();
+  expect(run().disabled).toBe(true);
+  await fill(0, "007");
+  await enter();                                  // :id is still missing
+  expect(sent).toEqual([]);
+  await fill(1, "42");
+  await enter();
+  expect($(".ask")).toBeNull();
+  expect(sent[0].params).toEqual({ ":note": "007", ":id": 42 });
+  expect($(".usedvalues").textContent).toBe("With :note = '007', :id = 42");
+
+  $(".btn.commit").click();                       // what was previewed, without asking again
+  await settle();
+  expect($(".ask")).toBeNull();
+  expect(sent[1]).toMatchObject({ commit: true, params: { ":note": "007", ":id": 42 } });
+
+  await ctrlEnter();
+  expect([...el.shadowRoot.querySelectorAll(".ask textarea")].map((t) => t.value)).toEqual(["007", "42"]);
+  button("Cancel").click();
+  await settle();
+  expect([$(".ask"), sent.length]).toEqual([null, 2]);
+});
+
+test("exporting uses the values the query ran with", async () => {
+  const seen = [];
+  const { el, settle, $, type, ctrlEnter, button } = await mount({
+    "/run": (body) => { seen.push(["run", body.params]); return read(["a"], [[1]], { capped: true, rowCount: 2 }); },
+    "/export": (body) => { seen.push(["export", body.params]); return answer({ error: "stop here" }, false); },
+  });
+  await type("SELECT * FROM t WHERE id > ?");
+  await ctrlEnter();
+  $(".ask textarea").value = "5";
+  $(".ask textarea").dispatchEvent(new window.Event("input"));
+  await settle();
+  $(".ask .btn.primary").click();
+  await settle();
+  button("Export CSV").click();
+  await settle();
+  expect(seen).toEqual([["run", { "?1": 5 }], ["export", { "?1": 5 }]]);
+  expect(el._result.params).toEqual({ "?1": 5 });
+});
+
 // ---- editing cells, plans and snapshots ---------------------------------------
 const CATALOG = { tables: { t: { type: "table", columns: [{ name: "id", type: "INTEGER", pk: true }, { name: "note", type: "TEXT" }] } } };
 async function editable(replies = {}) {
@@ -555,6 +612,14 @@ const PROJECTS = [{ name: "nuc", host: "me@nuc", remoteDb: "/srv/app.db" }, { na
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
 const failed = (status, body) => ({ ok: false, status, json: async () => body });
 
+test("a mistake in projects.json is shown, and stays while you work", async () => {
+  const { $, el, settle } = await mount({ "/databases": () => ok({ local: [], projects: [], projectsProblem: "None of the projects are used, because it isn't valid JSON." }) });
+  expect($(".banner.err").textContent).toContain("isn't valid JSON");
+  await el._check();                                         // clears its own messages, not this
+  await settle();
+  expect($(".banner.err").textContent).toContain("isn't valid JSON");
+});
+
 // The server's side: which database is open, and what /remote/connect answers.
 async function mountRemote({ connect, canConnect = true } = {}) {
   const at = { remote: null, asked: [] };
@@ -712,4 +777,34 @@ test("a page served by another computer goes by the name and colour in its link"
   const m = await mountAt({ name: "box17", remote: true, colour: null });
   expect(window.location.hash).toBe("");
   expect([m.label(), m.colour()]).toEqual(["nuc", "#c00"]);
+});
+
+// ---- the sidebar --------------------------------------------------------------
+test("a foreign key opens to tick columns of the table it points to", async () => {
+  const id = { name: "id", type: "INTEGER", pk: true };
+  const answer = (body) => () => ({ ok: true, status: 200, json: async () => body });
+  const { el, settle } = await mount({
+    "/tables": answer({ tables: [{ name: "goods", rows: 1 }] }),
+    "/catalog": answer({ tables: {
+      goods: { type: "table", columns: [id, { name: "category_id", type: "INTEGER", fk: { table: "category", column: "id" } }],
+        foreignKeys: [{ table: "category", from: ["category_id"], to: ["id"] }] },
+      category: { type: "table", columns: [id, { name: "description", type: "TEXT" }] },
+    } }),
+  });
+  const press = async (sel) => { el.shadowRoot.querySelector(sel).click(); await settle(); };
+  await press(".side .twist");
+  await press(".cols .twist");
+  await press('.cols [title^="category.description"] input');
+  expect(el._picked).toMatchObject([{ table: "goods", column: "description" }]);
+  // Inserting names alone would leave out the join they need, and nothing here is writable.
+  const buttons = [...el.shadowRoot.querySelectorAll(".picked button")].map((b) => [b.textContent, b.disabled]);
+  expect(buttons.slice(0, 2)).toEqual([["Insert", true], ["SELECT", false]]);
+  expect(buttons.length).toBe(3);
+
+  // "All columns" is the table's own, and leaves the lookup ticked.
+  await press(".cols input");
+  expect(el._picked.map((p) => p.column)).toEqual(["description", "id", "category_id"]);
+  await press(".cols input");
+  await press(".picked button:nth-of-type(2)");
+  expect(el._tabs.at(-1).sql).toBe("SELECT c.description AS category_description\nFROM goods g\nLEFT JOIN category c ON c.id = g.category_id\nLIMIT 500;");
 });

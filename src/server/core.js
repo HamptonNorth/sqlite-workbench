@@ -11,6 +11,7 @@
 import { encodeValue, decodeValue, isCutBlob, formatRow, sqlLiteral } from "../shared/values.js";
 import { quoteIdent } from "../shared/names.js";
 import { splitStatements } from "../shared/sql.js";
+import { parameters, withValues } from "../shared/params.js";
 
 // Hard caps so a runaway query can't flood the browser: rows, and (roughly) the
 // characters in them, for tables that keep documents in a column.
@@ -196,10 +197,30 @@ export function handleCheck(sqlite, sql) {
   }
 }
 
+// ---- values for :id and the like --------------------------------------------
+// `given` maps each parameter's name to its value, encoded as in values.js. Returns
+// what to bind, in SQLite's order. Throws if any is missing: SQLite would take it as
+// NULL, and `WHERE id = NULL` finds nothing without saying why.
+function bindings(sqlite, sql, given) {
+  const count = sqlite.inspect(sql).params;
+  const wanted = parameters(sql);
+  if (Math.max(0, ...wanted.map((p) => p.index)) !== count) {
+    throw new Error("The parameters in this statement can't be worked out. Use simple names, such as :id.");
+  }
+  const missing = wanted.filter((p) => !Object.hasOwn(given ?? {}, p.name)).map((p) => p.name);
+  if (missing.length) {
+    throw Object.assign(new Error(`Not run: there's no value for ${missing.join(", ")}.`), { code: "needs_values" });
+  }
+  const values = new Array(count).fill(null);   // a gap, as in "?1, ?3", is never used
+  for (const p of wanted) values[p.index - 1] = decodeValue(given[p.name]);
+  return values;
+}
+const failed = (e) => ({ status: 400, body: { error: e.message, code: e.code === "needs_values" ? e.code : undefined } });
+
 // ---- reading rows ----------------------------------------------------------
 // Rows come back as ARRAYS in column order. As objects, `SELECT a.id, b.id`
 // would keep only one of the two ids.
-function openRows(db, sql) {
+function openRows(db, sql, values = []) {
   const stmt = db.prepare(sql);
   stmt.safeIntegers(true);   // exact integers; encodeValue makes them JSON-safe
   const columns = stmt.columnNames;
@@ -207,14 +228,14 @@ function openRows(db, sql) {
   // unique. Otherwise values(), which holds the whole result in memory.
   const unique = new Set(columns).size === columns.length;
   const rows = unique
-    ? stmt.iterate()
-    : stmt.values();
+    ? stmt.iterate(...values)
+    : stmt.values(...values);
   return { stmt, columns, rows, toArray: unique ? (r) => columns.map((c) => r[c]) : (r) => r };
 }
 
 // Keep the first rows, up to the caps above, and count the rest.
-function collectRows(db, sql) {
-  const { stmt, columns, rows, toArray } = openRows(db, sql);
+function collectRows(db, sql, values) {
+  const { stmt, columns, rows, toArray } = openRows(db, sql, values);
   try {
     const kept = [];
     let rowCount = 0, chars = 0, blobsCut = false;
@@ -232,25 +253,25 @@ function collectRows(db, sql) {
 }
 
 /** A read, always on the readonly connection - which refuses anything else. */
-export function runRead(sqlite, sql) {
+export function runRead(sqlite, sql, params) {
   const started = Date.now();
   try {
-    const result = collectRows(sqlite.readonlyDb(), sql);
+    const result = collectRows(sqlite.readonlyDb(), sql, bindings(sqlite, sql, params));
     return { status: 200, body: { mode: "read", ...result, ms: Date.now() - started } };
   } catch (e) {
-    return { status: 400, body: { error: e.message } };
+    return failed(e);
   }
 }
 
 // ---- POST /export ----  the whole result, past MAX_ROWS, blobs in full.
-export function handleExport(sqlite, { sql, format } = {}) {
+export function handleExport(sqlite, { sql, params, format } = {}) {
   const kind = format === "csv" ? "csv" : "txt";
   const text = String(sql ?? "").trim();
   const multi = rejectMultiple(text);
   if (multi) return { status: 400, body: { error: multi } };
   try {
     if (!isRead(sqlite, text)) return { status: 400, body: { error: "Only a query's results can be exported." } };
-    const { stmt, columns, rows, toArray } = openRows(sqlite.readonlyDb(), text);
+    const { stmt, columns, rows, toArray } = openRows(sqlite.readonlyDb(), text, bindings(sqlite, text, params));
     try {
       const lines = [formatRow(columns, kind)];
       for (const r of rows) {
@@ -261,17 +282,18 @@ export function handleExport(sqlite, { sql, format } = {}) {
       stmt.finalize();
     }
   } catch (e) {
-    return { status: 400, body: { error: e.message } };
+    return failed(e);
   }
 }
 
 // ---- POST /run ----  execute ONE statement.
-// { sql, commit?, canWrite, who?, onExecute? }
+// { sql, params?, commit?, canWrite, who?, onExecute? }
+//   params  - values for :id and the like, by name: { ":id": 42 }
 //   commit  - false (default) is a DRY RUN: the write is rolled back and we
 //             report what it WOULD have changed. true actually persists it.
-//   who     - identity for the audit trail (from the auth policy; Slice 6).
-//   onExecute - audit sink, called for every executed statement.
-export function handleRun(sqlite, { sql, commit = false, canWrite = false, origins = canWrite, who = null, onExecute } = {}) {
+//   who     - identity for the audit trail. Always null for now: there are no logins.
+//   onExecute - audit sink, called for every write, dry runs included. Not for reads.
+export function handleRun(sqlite, { sql, params, commit = false, canWrite = false, origins = canWrite, who = null, onExecute } = {}) {
   const text = String(sql ?? "").trim();
   if (!text) return { status: 400, body: { error: "no SQL supplied" } };
 
@@ -284,7 +306,7 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, origi
   try { read = isRead(sqlite, text); }
   catch (e) { return { status: 400, body: { error: e.message } }; }
   if (read) {
-    const result = runRead(sqlite, text);
+    const result = runRead(sqlite, text, params);
     // For someone who may edit, or switch to editing: where each column came from, so the grid can tell
     // which cells stand for something in a table.
     if (origins && result.status === 200) {
@@ -304,16 +326,20 @@ export function handleRun(sqlite, { sql, commit = false, canWrite = false, origi
     };
   }
 
+  let values;
+  try { values = bindings(sqlite, text, params); }
+  catch (e) { return failed(e); }
+
   const returnsRows = sqlite.inspect(text).reader;   // RETURNING, or a pragma
   const done = inTransaction(sqlite, commit, (db) => {
-    if (returnsRows) return collectRows(db, text);
+    if (returnsRows) return collectRows(db, text, values);
     // prepare(), not db.run(): it compiles one statement and no more, so
     // nothing after it - a stray COMMIT, say - could run even if miscounted.
     const stmt = db.prepare(text);
-    try { stmt.run(); } finally { stmt.finalize(); }
+    try { stmt.run(...values); } finally { stmt.finalize(); }
   });
   if (done.failed) return done.failed;
-  return wrote(done, { sql: text, commit, who, onExecute, started, extra: done.result });
+  return wrote(done, { sql: values.length ? withValues(text, params) : text, commit, who, onExecute, started, extra: done.result });
 }
 
 // ---- writing ---------------------------------------------------------------
@@ -534,8 +560,8 @@ export async function handleRestore(sqlite, { file, log, canWrite = false, who =
 //
 // `store` is the sidecar snippet store (src/server/sidecar.js).
 
-// In dev mode there's no auth, so identity is null and snippets are owned by
-// null - a single local user, who may edit anything. With real auth (Slice 6)
+// There are no logins yet, so identity is null, snippets are owned by null, and
+// anyone may change them. Given a policy that names people (see startServer),
 // `owner` is the who, and only that who or an admin may change a snippet.
 function canEditSnippet(row, who, isAdmin) {
   return !!isAdmin || row.owner == null || row.owner === who;

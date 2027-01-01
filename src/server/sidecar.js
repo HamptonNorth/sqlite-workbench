@@ -132,7 +132,7 @@ export function openSidecar(targetDbPath, { snippetsInDb = false } = {}) {
   }
 
   // ---- audit ----------------------------------------------------------------
-  // Record every executed statement (dry runs included, flagged uncommitted).
+  // Record every write (dry runs included, flagged uncommitted).
   // The snapshot column names the restore point for a committed write.
   function appendAudit({ who = null, sql, rowsAffected = null, committed, snapshot = null }) {
     handle()

@@ -5,8 +5,9 @@ Default home for local development / scratch SQLite databases.
 Drop a `.db` (or `.sqlite`) file here and point the tool at it:
 
 ```bash
-bun run dev ./data/app.db          # read-only, hot-reload
-bun run dev ./data/app.db --write  # enable editing
+bun run sample                        # makes data/sample.db, if you have none
+bun run dev ./data/sample.db          # read-only, hot-reload
+bun run dev ./data/sample.db --write  # enable editing
 ```
 
 Database files in this directory are git-ignored (only this README and

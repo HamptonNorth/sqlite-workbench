@@ -11,7 +11,7 @@ import {
   handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
-import { colourOf, loadProjects, getProject } from "./registry.js";
+import { colourOf, loadProjects, getProject, registryProblem } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
@@ -54,8 +54,7 @@ function clientAssets(base) {
   return _assetsPromise;
 }
 
-// Slice 1 landing page: prove we're connected and reading the file. Replaced by
-// the real client shell in Slice 3.
+// A plain list of tables, served only if the client bundle can't be built.
 function landingPage({ sqlite }) {
   const tables = sqlite.listTables();
   const walWarning = sqlite.isWal
@@ -133,8 +132,10 @@ async function readJson(req) {
  * @param {number} opts.port
  * @param {string} opts.base     API base path (e.g. "/api")
  * @param {object} [opts.policy] { canRead(req), canWrite(req), whoOf(req),
- *   isAdmin(req) } - Slice 6 injects real auth here. Defaults: read allowed
- *   (localhost dev), write follows --write, identity null, not admin.
+ *   isAdmin(req) } - NOT USED YET: a place for logins, which the workbench doesn't
+ *   have, so nothing passes it. Without it anyone who can reach the server may
+ *   read, write follows --write, and nobody has a name: the audit trail's "who" and
+ *   a snippet's owner are always null.
  * @param {number} [opts.queryTimeoutMs] stop a read after this long; 0 = never
  * @param {boolean} [opts.history] record every query run, in the sidecar
  * @param {boolean} [opts.canSwitch] the page may switch between read-only and
@@ -311,6 +312,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
             dataDir: dataDirResolved,
             local: listLocalDbs(dataDirResolved),
             projects: loadProjects(),
+            projectsProblem: registryProblem(),  // why there are none, if the registry has a mistake in it
             canConnect: !!connectRemote,       // else the page can only explain the projects
             project: remote?.project ?? null,  // the one that is open
           });
@@ -443,7 +445,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           srv.timeout(req, 0);   // our own limit applies, not the idle-connection one
           const started = Date.now();
           const result = await runCancellable(req, body.id, {
-            op: "run", dbPath: c.dbPath, sql: body.sql, commit: body.commit === true, origins: canSwitch,
+            op: "run", dbPath: c.dbPath, sql: body.sql, params: body.params, commit: body.commit === true, origins: canSwitch,
             write: c.sqlite.canWrite && canWrite(req), who: whoOf(req),
           }, canKill);
           if (history && String(body.sql ?? "").trim()) {
@@ -515,7 +517,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           if (wrong) return wrong;
           srv.timeout(req, 0);
           return send(await runCancellable(req, body.id,
-            { op: "export", dbPath: conn.dbPath, sql: body.sql, format: body.format }, true));
+            { op: "export", dbPath: conn.dbPath, sql: body.sql, params: body.params, format: body.format }, true));
         }
 
         // ---- snippets (sidecar store) ----

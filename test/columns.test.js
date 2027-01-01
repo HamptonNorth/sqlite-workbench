@@ -12,6 +12,7 @@ import { handleCatalog } from "../src/server/core.js";
 import { completionsFor } from "../src/client/complete.js";
 import { expandStar } from "../src/client/expand.js";
 import { generateSelect, generateInsert, generateUpdate, canWriteTo, columnList } from "../src/client/generate.js";
+import { keyId } from "../src/client/relations.js";
 
 let dir, db, sqlite, catalog;
 beforeAll(() => {
@@ -25,9 +26,16 @@ beforeAll(() => {
     CREATE TABLE order_items (order_id INTEGER REFERENCES orders, product_id INTEGER REFERENCES products(id), qty INTEGER);
     CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, manager_id INTEGER REFERENCES staff(id));
     CREATE TABLE region (country TEXT, code TEXT, title TEXT, PRIMARY KEY (country, code));
-    CREATE TABLE shop (id INTEGER PRIMARY KEY, country TEXT, code TEXT, FOREIGN KEY (country, code) REFERENCES region);
+    CREATE TABLE shop (id INTEGER PRIMARY KEY, country TEXT, code TEXT, region_title TEXT, FOREIGN KEY (country, code) REFERENCES region);
     CREATE TABLE "odd table" ("my col" TEXT, "order" INTEGER);
     CREATE TABLE dangling (x INTEGER REFERENCES nowhere(id));
+    CREATE TABLE category (id INTEGER PRIMARY KEY, description TEXT);
+    CREATE TABLE goods (id INTEGER PRIMARY KEY, name TEXT, category_id INTEGER REFERENCES category,
+      created_by INTEGER REFERENCES person, updated_by INTEGER REFERENCES person);
+    CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO person VALUES (1, 'Ann'), (2, 'Bob');
+    INSERT INTO category VALUES (1, 'Tools'); INSERT INTO staff VALUES (1, 'Ann', NULL), (2, 'Bob', 1);
+    INSERT INTO goods VALUES (1, 'saw', 1, 1, 2), (2, 'mystery', NULL, 2, NULL);
+    INSERT INTO region VALUES ('UK', 'K', 'Kent'); INSERT INTO shop (country, code) VALUES ('UK', 'K');
     CREATE VIEW cheap AS SELECT id, name FROM products;
     INSERT INTO products (id, name, price) VALUES (1, 'saw', 5); INSERT INTO orders VALUES (1, 'ann');
     INSERT INTO order_items VALUES (1, 1, 3);
@@ -147,11 +155,52 @@ describe("generated SQL", () => {
     const direct = generateSelect(picks("orders.customer", "order_items.qty"), catalog);
     expect(direct).toBe("SELECT o.customer, oi.qty\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id;");
     const linked = generateSelect(picks("orders.customer", "products.name"), catalog);
-    expect(linked).toBe("SELECT o.customer, p.name\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id\nJOIN products p ON p.id = oi.product_id;");
+    expect(linked).toBe("SELECT o.customer, p.name\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id\nLEFT JOIN products p ON p.id = oi.product_id;");
     expect(runs(direct)).toEqual([["ann", 3]]);
     expect(runs(linked)).toEqual([["ann", "saw"]]);
     // Ticked in an order where neighbours aren't adjacent.
     expect(runs(generateSelect(picks("orders.id", "products.id", "order_items.qty"), catalog))).toEqual([[1, 1, 3]]);
+  });
+
+  it("keeps rows whose key is empty, and those joined on from there", () => {
+    // A required key can use a plain JOIN; an optional one can't, nor what follows it.
+    const t = (columns, ...foreignKeys) => ({ type: "table", columns, foreignKeys });
+    const id = { name: "id", type: "INTEGER", pk: true, auto: true };
+    const fk = (from, table) => ({ table, from: [from], to: ["id"] });
+    const tables = (need) => ({ tables: {
+      a: t([id, { name: "b_id", ...need }], fk("b_id", "b")),
+      b: t([id, { name: "c_id", notnull: true }], fk("c_id", "c")), c: t([id]),
+    } });
+    const sql = (need) => generateSelect(picks("a.id", "b.id", "c.id"), tables(need)).match(/(LEFT )?JOIN/g);
+    expect(sql({ notnull: true })).toEqual(["JOIN", "JOIN"]);
+    expect(sql({})).toEqual(["LEFT JOIN", "LEFT JOIN"]);
+  });
+
+  it("looks up a foreign key's description, with a join for each key", () => {
+    const look = (table, from, column) => ({
+      table, column, via: keyId(catalog.tables[table].foreignKeys.find((k) => k.from[0] === from)),
+    });
+    const goods = [...picks("goods.name"), look("goods", "category_id", "description"),
+      look("goods", "created_by", "name"), look("goods", "updated_by", "name"), look("goods", "created_by", "id")];
+    const sql = generateSelect(goods, catalog);
+    expect(sql).toBe("SELECT g.name, c.description AS category_description, p.name AS created_by_name, " +
+      "p2.name AS updated_by_name, p.id AS created_by_id\nFROM goods g\n" +
+      "LEFT JOIN category c ON c.id = g.category_id\nLEFT JOIN person p ON p.id = g.created_by\n" +
+      "LEFT JOIN person p2 ON p2.id = g.updated_by;");
+    expect(runs(sql)).toEqual([["saw", "Tools", "Ann", "Bob", 1], ["mystery", null, "Bob", null, 2]]);
+    expect(canWriteTo(goods, catalog)).toBe(false);
+
+    // A table that points to itself, a key of two columns, and nothing else ticked.
+    const boss = generateSelect([...picks("staff.name"), look("staff", "manager_id", "name")], catalog);
+    expect(runs(boss)).toEqual([["Ann", null], ["Bob", "Ann"]]);
+    expect(boss).toContain("AS manager_name");
+    const region = generateSelect([look("shop", "country", "title")], catalog);
+    expect(region).toBe("SELECT r.title AS region_title\nFROM shop s\nLEFT JOIN region r ON r.country = s.country AND r.code = s.code;");
+    expect(runs(region)).toEqual([["Kent"]]);
+    // Beside ordinary joins, and a heading that would clash with a ticked column.
+    expect(runs(generateSelect([...picks("orders.customer", "order_items.qty"), look("order_items", "product_id", "name")], catalog)))
+      .toEqual([["ann", 3, "saw"]]);
+    expect(generateSelect([...picks("shop.region_title"), look("shop", "country", "title")], catalog)).toContain("AS region_title_2");
   });
 
   it("leaves what it can't know as a gap that won't run", () => {

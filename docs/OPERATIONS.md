@@ -63,6 +63,30 @@ owner and permissions. Without `"sudo": true` you'll get `cp: … Permission den
 Registry resolution order: `$SWB_PROJECTS`, then `./projects.json`, then
 `~/.config/sqlite-workbench/projects.json`.
 
+### Projects on this computer
+
+A project can also be a database here. Give it a `db` instead of a `host`:
+
+```json
+{
+  "projects": {
+    "portfolio": { "db": "~/code/portfolio/data/portfolio.db", "readOnly": true }
+  }
+}
+```
+
+It is then under **Connect to → Projects**, and opens with
+`sqlite-workbench --project portfolio` or, once the Linux app is installed, a link to
+`sqlite-workbench://portfolio`. A `db` without a leading `/` or `~/` is relative to
+`projects.json`. Links use the `projects.json` in `~/.config/sqlite-workbench`.
+
+**`"readOnly": true`** takes **Allow editing** away. It goes by the file, so it holds
+however the database is opened, with `--write` too. While `projects.json` has a mistake in
+it, nothing on this computer can be switched to editing, as a lock might be hidden. On a
+remote project it holds when that is opened from the menu, but not for
+`sqlite-workbench host:/path`. It prevents accidents, and isn't protection from someone
+who can edit `projects.json`.
+
 ### A colour for each server
 
 The page always names the computer its database is on, next to the title. Give each one

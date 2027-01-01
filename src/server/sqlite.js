@@ -93,9 +93,16 @@ export function openSqlite({
   // A second, READONLY handle. This is the real gate for read-only users:
   // SQLite refuses any write on it regardless of the SQL. Lazy so a DB that's
   // never queried pays nothing.
-  let _ro = null;
+  //
+  // An app may restore a backup by putting another file in this one's place. The
+  // handle would go on reading the old file, so it is opened again.
+  let _ro = null, _roFile;
+  const whichFile = () => { try { const s = statSync(path); return `${s.dev}:${s.ino}`; } catch { return _roFile; } };
   function readonlyDb() {
+    const file = whichFile();
+    if (_ro && file !== _roFile) { _ro.close(); _ro = null; }
     if (!_ro) {
+      _roFile = file;
       _ro = new Database(path, { readonly: true });
       _ro.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
     }

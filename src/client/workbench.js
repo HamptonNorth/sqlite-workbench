@@ -171,6 +171,7 @@ class SqlWorkbench extends LitElement {
     _busy:     { state: true },
     _canWrite: { state: true },
     _canSwitch: { state: true },  // between read-only and read/write
+    _locked:   { state: true },   // why this database may only be looked at | null
     _canOpen:  { state: true },   // any database, through a file dialog
     _databases:{ state: true },   // { current, local[], projects[] } | null
     _projectInfo: { state: true },// a remote project shown in the "how to" modal | null
@@ -400,6 +401,7 @@ class SqlWorkbench extends LitElement {
       const caps = await this._get("/capabilities");
       this._canWrite = !!caps.canWrite;
       this._canSwitch = !!caps.canSwitch;
+      this._locked = caps.locked ?? null;
       this._canOpen = !!caps.canOpen;
       this._version = caps.version ?? "";
       this._dbPath = caps.database?.path;
@@ -470,7 +472,7 @@ class SqlWorkbench extends LitElement {
     if (val.startsWith("project:")) {
       const p = this._databases?.projects?.find((p) => p.name === val.slice("project:".length));
       if (!p) return;
-      if (!this._databases.canConnect || !p.host || !p.remoteDb) this._showProject(p);
+      if (!p.local && (!this._databases.canConnect || !p.host || !p.remoteDb)) this._showProject(p);
       else if (this._mayDiscard()) this._openProject(p);
       return;
     }
@@ -486,10 +488,12 @@ class SqlWorkbench extends LitElement {
     this._scriptOpen = {};
   }
 
-  // Open a project's database over SSH. What's open now stays open until it answers.
+  // Open a project's database, over SSH unless it's on this computer. What's open now
+  // stays open until it answers.
   async _openProject(p) {
     if (this._connecting) return;
     this._projectInfo = null;
+    if (p.local) return this._switchDb(() => this._post("/remote/connect", { name: p.name }));
     this._connecting = { name: p.name, cancelling: false };
     await this._switchDb(() => this._post("/remote/connect", { name: p.name }), (e) => this._showProject(p, e.message));
     this._connecting = null;
@@ -1262,7 +1266,7 @@ class SqlWorkbench extends LitElement {
           ${this._place ? html`<span class="place" title=${this._place.remote ? `The database is on ${this._place.name}, not on this computer` : "The database is on this computer"}>${
             this._place.name}${this._place.remote ? "" : " (local)"}</span>` : ""}
           ${this._version ? html`<button class="version" title="About: version, build date and details for looking into a problem" @click=${() => this._openAbout()}>v${this._version}</button>` : ""}
-          <span class="badge ${this._canWrite ? "rw" : "ro"}">${this._canWrite ? "read / write" : "read-only"}</span>
+          <span class="badge ${this._canWrite ? "rw" : "ro"}" title=${!this._canWrite && this._locked ? this._locked : ""}>${this._canWrite ? "read / write" : this._locked ? "read-only 🔒" : "read-only"}</span>
           ${this._canSwitch ? html`<button class="link small" ?disabled=${this._busy} @click=${() => this._switchMode()}
             title=${this._canWrite ? "Go back to a connection that can't change anything" : "Allow changes to this database"}>${this._canWrite ? "Make read-only" : "Allow editing"}</button>` : ""}
           ${this._renderConnect()}
@@ -1382,7 +1386,7 @@ class SqlWorkbench extends LitElement {
     `;
   }
 
-  // "Connect to:" — local databases in the data dir, then remote projects. A
+  // "Connect to:" — local databases in the data dir, then projects, local and remote. A
   // local pick switches the connection; a project pick opens it over SSH, or
   // explains the ops flow where this workbench may not connect.
   _renderConnect() {
@@ -1398,11 +1402,12 @@ class SqlWorkbench extends LitElement {
               (l) => html`<option value="local:${l.name}" ?selected=${open === `local:${l.name}`}>${l.name}</option>`
             )}
           </optgroup>
-          ${dbs.projects?.length
-            ? html`<optgroup label="Projects (remote)">
-                ${dbs.projects.map((p) => html`<option value="project:${p.name}" ?selected=${open === `project:${p.name}`}>${p.name}  ↗</option>`)}
-              </optgroup>`
-            : ""}
+          ${[["Projects", true], ["Projects (remote)", false]].map(([label, local]) => {
+            const projects = (dbs.projects ?? []).filter((p) => !!p.local === local);
+            return projects.length ? html`<optgroup label=${label}>
+                ${projects.map((p) => html`<option value="project:${p.name}" ?selected=${open === `project:${p.name}`}>${p.name}${local ? "" : "  ↗"}</option>`)}
+              </optgroup>` : "";
+          })}
         </select>
       </label>
     `;

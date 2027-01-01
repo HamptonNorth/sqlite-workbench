@@ -118,7 +118,7 @@ describe("opening a project", () => {
   it("documents registries that work as they are", () => {
     const root = join(import.meta.dir, "..");
     const examples = [...readFileSync(join(root, "docs/OPERATIONS.md"), "utf8").matchAll(/```jsonc?\n([^]*?)```/g)].map((m) => m[1]);
-    expect(examples.length).toBe(2);
+    expect(examples.length).toBe(3);
     for (const text of [...examples, readFileSync(join(root, "projects.example.json"), "utf8")]) {
       writeFileSync(process.env.SWB_PROJECTS, text);
       expect(registryProblem()).toBeNull();

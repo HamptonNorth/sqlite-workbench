@@ -7,12 +7,14 @@
 
 import { parseArgs } from "node:util";
 import { existsSync, statSync, accessSync, constants } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolve, basename, dirname } from "node:path";
 import { openSqlite } from "../src/server/sqlite.js";
 import { openSidecar, migrateLegacySidecar, sidecarPath } from "../src/server/sidecar.js";
 import { startServer } from "../src/server/server.js";
 import { connectRemote, parseTarget } from "../src/remote/connect.js";
 import { newToken } from "../src/server/guard.js";
+import { getProject, loadProjects, projectDb, projectInLink, registryProblem, whyLocked } from "../src/server/registry.js";
 import { BUILD, VERSION } from "../src/server/version.js";
 import { APP_PATH, openWindow, windowClosed } from "../src/app/window.js";
 import { lastDatabase, rememberDatabase } from "../src/app/last-database.js";
@@ -21,6 +23,7 @@ import { canShowDialogs, chooseDatabase, showError } from "../src/app/dialogs.js
 
 const USAGE = `sqlite-workbench <db.sqlite> [options]
 sqlite-workbench <host>:<path> [options]
+sqlite-workbench --project <name> [options]
 
   <db.sqlite>          path to the SQLite database file (required)
   <host>:<path>        a database on a machine you can reach with "ssh <host>". The
@@ -28,6 +31,8 @@ sqlite-workbench <host>:<path> [options]
                        database, and its page opens here through an SSH tunnel
 
 Options:
+  --project <name>     open the database of a local project in projects.json. A link
+                       to sqlite-workbench://<name> does the same in the Linux app
   --app                open in a window of its own (Linux; needs Brave, Chrome, Chromium
                        or Edge). Without a database, opens the last one, or asks
                        if there is none. Stops when the window closes
@@ -65,6 +70,7 @@ Examples:
   sqlite-workbench ./app.db --port 8080 --host 127.0.0.1
   sqlite-workbench myserver:/srv/myapp/app.db
   sqlite-workbench user@myserver:~/app.db --write
+  sqlite-workbench --app --project myapp
 `;
 
 // Started from the menu there is no terminal to print an error in, so show a dialog.
@@ -82,6 +88,7 @@ try {
     options: {
       app: { type: "boolean", default: false },
       write: { type: "boolean", default: false },
+      project: { type: "string" },
       port: { type: "string" },
       host: { type: "string" },
       base: { type: "string" },
@@ -119,6 +126,25 @@ if (values.help) {
   process.exit(0);
 }
 
+// From the desktop: a link clicked in a browser, or a file as an address.
+const link = positionals.length === 1 ? projectInLink(positionals[0]) : null;
+if (link !== null) { positionals.pop(); values.project ??= link; }
+else if (positionals[0]?.startsWith("file://")) {
+  try { positionals[0] = fileURLToPath(positionals[0]); }
+  catch { await die(`error: can't open ${positionals[0]}`); }
+}
+if (values.project !== undefined) {
+  if (positionals.length) await die("error: give either --project or a database, not both");
+  const name = values.project, file = projectDb(name);
+  if (!file) {
+    const problem = registryProblem(), known = loadProjects().filter((p) => p.local).map((p) => p.name).join(", ");
+    await die(`error: ${problem ?? (getProject(name)
+      ? `"${name}" is on another computer. Open it from "Connect to" in the workbench`
+      : `there is no project "${name}" in projects.json. ${known ? `Projects on this computer: ${known}` : "It has no projects on this computer"}`)}`);
+  }
+  positionals.push(file);
+}
+
 if (values.app) {
   if (process.platform !== "linux") await die("error: --app is for Linux only. Run without it and open the address in your browser");
   if (values.host) await die("error: --app can't be combined with --host");
@@ -135,7 +161,7 @@ if (positionals.length === 0) await die(`error: no database file given\n\n${USAG
 if (positionals.length > 1) await die(`error: expected one database file, got ${positionals.length}\n\n${USAGE}`);
 
 // A database on another machine. A file here whose name has a colon still opens.
-const target = existsSync(positionals[0]) ? null : parseTarget(positionals[0]);
+const target = values.project !== undefined || existsSync(positionals[0]) ? null : parseTarget(positionals[0]);
 if (target) {
   for (const name of ["app", "host", "base", "allow-host", "no-token", "tunnel"]) {
     if (values[name]?.length || values[name] === true) await die(`error: --${name} can't be used with a database on another machine`);
@@ -165,6 +191,12 @@ try {
   accessSync(dbPath, constants.R_OK);
 } catch {
   await die(`error: cannot read database file (check permissions): ${dbPath}`);
+}
+
+// These all change the file itself.
+for (const name of ["write", "set-wal", "snippets-in-db"]) {
+  const locked = values[name] && whyLocked(dbPath);
+  if (locked) await die(`error: --${name} can't be used: ${locked}`);
 }
 
 const port = values.port ? Number(values.port) : values.app ? 0 : 9999; // 0 = any free port
@@ -220,7 +252,7 @@ const server = startServer({ connection, makeConnection, dataDir, host, port, ba
   onSwitch: values.app ? rememberDatabase : undefined,
   connectRemote: personal && !values.tunnel ? connectRemote : undefined,   // the menu's remote projects
   canSwitch: personal, chooseFile: personal && canShowDialogs() ? chooseDatabase : undefined });
-if (values.app) rememberDatabase(dbPath);
+if (values.app && values.project === undefined) rememberDatabase(dbPath); // a link isn't a choice of what the menu opens
 
 // ---- friendly startup banner ----
 let tableCount = null;

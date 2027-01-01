@@ -1,12 +1,13 @@
 // The project registry - the same file scripts/remote.js uses. The server reads
-// it so the UI can list remote projects alongside local databases, and open them
-// over SSH (see remote-session.js) or show the operator the ops commands.
+// it so the UI can list projects alongside local databases. One with a "db" is a
+// file on this computer. One with a "host" is opened over SSH (see remote-session.js),
+// or the operator is shown the ops commands.
 //
 // Resolution order: $SWB_PROJECTS, then ./projects.json, then
 // ~/.config/sqlite-workbench/projects.json.
 
-import { existsSync, readFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve, join } from "node:path";
 import { homedir } from "node:os";
 
 export function resolveRegistryPath(cwd = process.cwd()) {
@@ -60,6 +61,61 @@ export function getProject(name, cwd = process.cwd()) {
   return { name, ...p };
 }
 
+// A local project's database, in full. Relative to the registry, and ~/ is home.
+function localDb(project, cwd) {
+  const { db } = project ?? {};
+  if (typeof db !== "string" || !db) return null;
+  return db.startsWith("~/") ? join(homedir(), db.slice(2)) : resolve(dirname(resolveRegistryPath(cwd)), db);
+}
+
+/** The path of a local project's database. Null for a remote project, or none of that name. */
+export const projectDb = (name, cwd = process.cwd()) => localDb(getProject(name, cwd), cwd);
+
+// The same file can be reached by a link, or another spelling of its path.
+const realPath = (path) => { try { return realpathSync(path); } catch { return resolve(path); } };
+
+/** The local project whose database this is. Null if it isn't one's. */
+export function projectAt(path, cwd = process.cwd()) {
+  const real = realPath(path);
+  const found = Object.entries(readRegistry(cwd).projects ?? {}).find(([, p]) => {
+    const db = localDb(p, cwd);
+    return db && realPath(db) === real;
+  });
+  return found ? found[0] : null;
+}
+
+/** Whether a project is marked to be looked at only. Anything but false counts, such as "yes". */
+export const isLocked = (project) => project?.readOnly !== undefined && project.readOnly !== false;
+
+/**
+ * Why a database here may not be changed, as a sentence to show. Null if it may.
+ * It goes by the file, so the lock holds however that was opened. And a registry
+ * with a mistake in it might hold a lock, so then nothing may be changed.
+ */
+export function whyLocked(path, cwd = process.cwd()) {
+  const { registry, problem } = load(cwd);
+  if (problem) return `Editing is off until this is fixed. ${problem}`;
+  const real = realPath(path);
+  for (const [name, p] of Object.entries(registry.projects ?? {})) {
+    const db = localDb(p, cwd);
+    if (db && isLocked(p) && realPath(db) === real) return lockNote(name);
+  }
+  return null;
+}
+export const lockNote = (name) => `"${name}" is set to read-only in projects.json.`;
+
+const SCHEME = "sqlite-workbench:";
+/**
+ * The project a link names: sqlite-workbench://<name>. Any web page can hold such a
+ * link, so a name is all it may give: never a path, a server, SQL or an option.
+ * @returns {string|null} null if it isn't a link
+ */
+export function projectInLink(text) {
+  if (!text.toLowerCase().startsWith(SCHEME)) return null;
+  const name = text.slice(SCHEME.length).replace(/^\/\//, "").replace(/\/$/, "");
+  try { return decodeURIComponent(name); } catch { return name; }
+}
+
 export function loadProjects(cwd = process.cwd()) {
   const out = [];
   for (const [name, p] of Object.entries(readRegistry(cwd).projects ?? {})) {
@@ -69,6 +125,7 @@ export function loadProjects(cwd = process.cwd()) {
       host: p.host ?? null,
       remoteDb: p.remoteDb ?? null,
       port: p.port ?? null,
+      local: localDb(p, cwd) !== null,
     });
   }
   return out;

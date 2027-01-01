@@ -165,6 +165,16 @@ describe.skipIf(process.platform !== "linux")("compiled app", () => {
     expect(readFileSync(join(dir, "shown"), "utf8")).toContain("database file not found: /no/such.db");
   });
 
+  test("a link opens its project, and doesn't change what the menu opens", async () => {
+    const shop = join(dir, "shop.db"), last = join(dir, "config/sqlite-workbench/last-database");
+    const d = new Database(shop); d.run("CREATE TABLE s (id)"); d.close();
+    writeFileSync(join(dir, "projects.json"), JSON.stringify({ projects: { shop: { db: shop, readOnly: true } } }));
+    const remembered = existsSync(last) && readFileSync(last, "utf8");
+    const { api } = await start(["--app", "sqlite-workbench://shop"], { SWB_BROWSER: "/bin/true" });
+    expect(await api("/capabilities")).toMatchObject({ canWrite: false, canSwitch: false, database: { path: shop } });
+    expect(existsSync(last) && readFileSync(last, "utf8")).toBe(remembered);
+  });
+
   test("another website can't hold the window open", async () => {
     const { url } = await start(["--app", db], { SWB_BROWSER: "/bin/true" });
     const r = await fetch(`${url}/api/window`, { headers: { origin: "http://evil.example", upgrade: "websocket" } });
@@ -177,7 +187,8 @@ describe.skipIf(process.platform !== "linux")("compiled app", () => {
     const app = join(dir, ".local/bin/sqlite-workbench");
     expect(Bun.spawnSync([app, "--version"], { env }).stdout.toString()).toStartWith("sqlite-workbench ");
     const entry = readFileSync(join(dir, "data/applications/sqlite-workbench.desktop"), "utf8");
-    expect(entry).toContain(`Exec="${app}" --app %f`);
+    expect(entry).toContain(`Exec="${app}" --app %u`);
+    expect(entry).toContain("x-scheme-handler/sqlite-workbench;");
     expect(entry).not.toContain("@");
     expect(install("--uninstall").exitCode).toBe(0);
     expect(existsSync(app)).toBe(false);

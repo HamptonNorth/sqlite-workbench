@@ -110,6 +110,7 @@ usual, so it can be copied to a Linux server with the same type of CPU and no Bu
 sqlite-workbench <db.sqlite> [options]
 sqlite-workbench <host>:<path> [options]     a database on a machine you can reach with
                                              "ssh <host>", with the workbench installed
+sqlite-workbench --project <name> [options]  a project on this computer, from projects.json
 
 Options:
   --app                open in a window of its own, and stop when it closes (Linux)
@@ -137,6 +138,14 @@ Options:
   -v, --version        show version
   -h, --help           show help
 ```
+
+### Opening it from another app
+
+Give a database on this computer a name in
+[`projects.json`](docs/OPERATIONS.md#projects-on-this-computer), and any page or
+program can open it in the Linux app with a link to `sqlite-workbench://<name>`. A link
+can only name a project: it can't give a path, a server, SQL or an option, and it always
+opens read-only. With `"readOnly": true` the database stays that way, however it is opened.
 
 ### On a server other people can log in to
 
@@ -334,6 +343,7 @@ src/client/
   index.html          # minimal shell that mounts it
 scripts/sample.js     # makes data/sample.db, to try the workbench on
 scripts/remote.js     # investigate / edit dispatcher for remote projects
+test/projects.test.js # projects on this computer, links to them, and the read-only lock
 test/connect.test.js  # opening a remote database, with fake-ssh.js as the network
 test/edit.test.js     # editing the right row, and restoring the right snapshot
 test/remote.test.js   # the remote edit flow, against a stand-in ssh and scp

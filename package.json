@@ -1,6 +1,6 @@
 {
   "name": "sqlite-workbench",
-  "version": "0.0.10",
+  "version": "0.0.11",
   "private": true,
   "type": "module",
   "description": "Standalone browser SQL workbench for a SQLite file. Read-only by default; opt-in editing with guard rails.",

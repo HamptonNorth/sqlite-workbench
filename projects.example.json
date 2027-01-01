@@ -12,6 +12,11 @@
   },
 
   "projects": {
+    "notes": {
+      "//": "A database on this computer. readOnly takes Allow editing away.",
+      "db": "~/notes/notes.db",
+      "readOnly": true
+    },
     "myapp": {
       "host": "user@server.example.com",
       "remoteDb": "/srv/myapp/db/app.sqlite",

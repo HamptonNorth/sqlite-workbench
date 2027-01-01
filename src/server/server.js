@@ -11,7 +11,7 @@ import {
   handleTables, handleCatalog, handleSchema, handleCheck, handleExplain, handleListSnapshots, isRead,
   handleListSnippets, handleCreateSnippet, handleUpdateSnippet, handleDeleteSnippet,
 } from "./core.js";
-import { colourOf, loadProjects, getProject, registryProblem } from "./registry.js";
+import { colourOf, loadProjects, getProject, isLocked, lockNote, projectAt, projectDb, registryProblem, whyLocked } from "./registry.js";
 import { projectScript } from "./opsplan.js";
 import { VERSION, NAME } from "./version.js";
 import { about } from "./about.js";
@@ -145,8 +145,8 @@ async function readJson(req) {
  *   a path itself: only the person at the computer can pick one.
  * @param {(path: string) => void} [opts.onSwitch] told when another database is opened
  * @param {(target: { host: string, path: string, bin?: string, signal: AbortSignal }) => Promise<object>} [opts.connectRemote]
- *   opens a database over SSH, so the page can open the registry's projects. The page
- *   only names a project: it never sends a host or a path.
+ *   opens a database over SSH, so the page can open the registry's projects, both remote
+ *   and local. The page only names a project: it never sends a host or a path.
  * @param {string} [opts.options] how it was started, for the About box
  * @param {boolean} [opts.overSsh] this was started over SSH, so whoever uses it is
  *   on another computer
@@ -178,7 +178,7 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
 
   // Read/write carries over to the next database, as --write always has.
   function switchTo(path, write = conn.sqlite.canWrite) {
-    const next = makeConnection(path, { write });
+    const next = makeConnection(path, { write: write && !whyLocked(path) });
     try { next.sqlite.listTables(); }          // opening is lazy; this proves it's a database
     catch (e) { next.close(); throw e; }
     const prev = conn;
@@ -229,6 +229,14 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
   async function openProject(name) {
     const project = getProject(name);
     if (!project) return json({ error: "unknown project" }, 404);
+    const file = projectDb(name);
+    if (file) {
+      if (!existsSync(file)) return json({ error: `There is no file at ${file}, where projects.json says "${name}" is.` }, 404);
+      try { switchTo(file, false); }
+      catch (e) { return json({ error: `Could not open ${basename(file)}: ${e.message}` }, 400); }
+      dataDirResolved = dirname(file);
+      return json({ ok: true, database: currentDb() });
+    }
     if (typeof project.host !== "string" || typeof project.remoteDb !== "string" || !project.host || !project.remoteDb) {
       return json({ error: `"${name}" needs a host and a remoteDb in projects.json.` }, 400);
     }
@@ -286,11 +294,12 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         if (route === "/capabilities") {
           if (remote) {
             srv.timeout(req, 0);
-            return json({ ...await remote.capabilities(), place: place(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
+            const caps = await remote.capabilities(), locked = isLocked(getProject(remote.project));
+            return json({ ...caps, canSwitch: caps.canSwitch && (caps.canWrite || !locked), locked: locked ? lockNote(remote.project) : null, place: place(), base, version: VERSION, app: !!onPages, canOpen: !!chooseFile });
           }
-          const w = canWrite(req);
+          const w = canWrite(req), locked = whyLocked(conn.dbPath);
           return json({ base, version: VERSION, canWrite: w, readOnly: !w, database: currentDb(), place: place(), persistTabs, history, app: !!onPages,
-            canSwitch, canOpen: !!chooseFile });
+            canSwitch: canSwitch && (w || !locked), locked, canOpen: !!chooseFile });
         }
 
         if (!canRead(req)) return json({ error: "forbidden" }, 403);
@@ -311,10 +320,10 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
             current: currentDb(),
             dataDir: dataDirResolved,
             local: listLocalDbs(dataDirResolved),
-            projects: loadProjects(),
+            projects: loadProjects().filter((p) => !p.local || connectRemote),
             projectsProblem: registryProblem(),  // why there are none, if the registry has a mistake in it
             canConnect: !!connectRemote,       // else the page can only explain the projects
-            project: remote?.project ?? null,  // the one that is open
+            project: remote ? remote.project : projectAt(conn.dbPath),  // the one that is open
           });
         }
 
@@ -397,6 +406,9 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
         if (remote) {
           srv.timeout(req, 0);
           const body = method === "GET" || method === "DELETE" ? undefined : await readJson(req);
+          if (route === "/mode" && body.write === true && isLocked(getProject(remote.project))) {
+            return json({ error: lockNote(remote.project), code: "locked" }, 403);
+          }
           return send(await remote.forward(method, route + url.search, body, req.signal));
         }
 
@@ -407,6 +419,8 @@ export function startServer({ connection, makeConnection, dataDir, host, port, b
           const wrong = wrongDb(conn, body.db);
           if (wrong) return wrong;
           const write = body.write === true;
+          const locked = write && whyLocked(conn.dbPath);
+          if (locked) return json({ error: locked, code: "locked" }, 403);
           if (write) {
             try { accessSync(conn.dbPath, constants.W_OK); }
             catch { return json({ error: `You don't have permission to change ${basename(conn.dbPath)}.` }, 400); }

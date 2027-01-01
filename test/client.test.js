@@ -508,3 +508,28 @@ test("About shows the version, build date and details", async () => {
   button("Close").click(); await settle();
   expect($(".about")).toBeNull();
 });
+
+test("highlighting a keyword shows how to use it, until you move on", async () => {
+  const { editor, $, type, press, settle } = await mount();
+  const select = async (anchor, head, userEvent = "select.pointer") => {
+    editor.view.dispatch({ selection: { anchor, head }, userEvent });
+    await Bun.sleep(280); await settle();
+  };
+  const title = () => $(".cm-syntax-head b")?.textContent ?? null;
+  await type("SELECT id FROM t GROUP BY id");
+  await select(0, 6);
+  expect(title()).toBe("SELECT");
+  expect($(".cm-syntax pre").textContent).toBe("SELECT id, full_name FROM users;");
+  await select(22, 17);                                            // backwards, and one word of two
+  expect(title()).toBe("GROUP BY");
+  await press("Escape");
+  expect(title()).toBeNull();
+  await select(7, 9);                                              // a column
+  expect(title()).toBeNull();
+  await select(0, 6, "select.search");                             // Find, not you
+  expect(title()).toBeNull();
+  await select(10, 14);
+  expect(title()).toBe("FROM");
+  await type("SELECT 1");
+  expect(title()).toBeNull();
+});

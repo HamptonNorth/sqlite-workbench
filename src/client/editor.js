@@ -20,6 +20,7 @@ import { completionsFor } from "./complete.js";
 import { expandStar } from "./expand.js";
 import { columnPicker } from "./picker.js";
 import { findProblems } from "./problems.js";
+import { syntaxReminder } from "./syntax-tip.js";
 
 const highlight = HighlightStyle.define([
   { tag: tags.keyword, color: "#4338ca", fontWeight: "600" },
@@ -139,6 +140,7 @@ export function createEditor({ root, catalog, onChange, onRun }) {
     autocompletion({ override: [source], icons: false, tooltipClass: picker.tooltipClass, addToOptions: [picker.tickBox] }),
     EditorView.lineWrapping,
     tableNames(catalog),
+    syntaxReminder(highlight),
     placeholder("One statement per run, e.g.  SELECT * FROM users LIMIT 20;"),
     EditorView.contentAttributes.of({ "aria-label": "SQL editor", spellcheck: "false" }),
     EditorView.updateListener.of((u) => { if (u.docChanged) onChange(u.state.doc.toString()); }),

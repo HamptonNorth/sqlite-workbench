@@ -147,6 +147,9 @@ Options:
   `Enter` inserts them in that order. `Tab` straight after `*` or `p.*` writes out
   its columns. Or expand a table in the sidebar and tick columns there, to insert
   them or to generate a `SELECT` (related tables joined), `INSERT` or `UPDATE`.
+- **Syntax reminder**: highlight a keyword, such as `SELECT` or `GROUP BY` (a
+  double-click will do), for examples of it, from the simplest to the full form.
+  `Esc` closes it.
 - **Results grid**, up to 10,000 rows: click a column name to sort, drag its edge to
   resize (double-click to fit), **Find in results** to search every column, and
   **Filters** for a box per column (`abc`, `=abc`, `!abc`, `>5`, `null`, `!null`).
@@ -259,6 +262,8 @@ src/client/
   complete.js         # what autocomplete offers, and in what order
   scope.js            # which tables and aliases the caret can see
   problems.js         # finds table names that don't exist
+  syntax.js           # the syntax reminder: its examples, and which keyword is highlighted
+  syntax-tip.js       # showing it in the editor
   picker.js           # ticking several columns in the autocomplete popup
   relations.js        # joins, from the catalog's foreign keys
   expand.js           # `*` written out as its columns
